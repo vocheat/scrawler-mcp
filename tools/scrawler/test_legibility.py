@@ -247,6 +247,10 @@ class GuardTests(unittest.TestCase):
             index = guard.pick([dict(strokes=[[POINT(0, 0), POINT(1, 1)]])], "∑", 0.7, False)
         self.assertEqual((index, guard.events, guard.unscored), (0, [], {"∑"}))
 
+    def test_an_unscored_class_forced_is_used_as_it_is_without_drawing_more(self):
+        """score() gives no margin for a class it does not know: a forced choice must not compare None with PICK_MARGIN."""
+        self.assertEqual(self.pick([(0, None)], "∑", force=True), (0, [], 4, 0))
+
 
 class ShapeTests(unittest.TestCase):
     def test_q_is_kept_only_with_a_straight_upright_stem(self):
@@ -272,7 +276,8 @@ class ShapeTests(unittest.TestCase):
 
     def test_look_alike_letters_and_markup_are_not_misreadings(self):
         for text, guess in (("и", "$u$"), ("Из", "$И_з$"), ("Ответ (а):", "Ответ (a):"),
-                            ("Точки; разрез", "Точки, разрез"), ("полюс 0", "полюс о"), ("-1.", "$1.")):
+                            ("Точки; разрез", "Точки, разрез"), ("полюс 0", "полюс о"), ("-1.", "$1."),
+                            ("Ответ:", "Oтвет:"), ("Вектор", "Bектор")):  # Latin capitals O and B for Cyrillic ones
             with self.subTest(text=text, guess=guess):
                 self.assertFalse(misread(text, guess))
         for text, guess in (("и", "ни"), ("Пределы", "Пределы пределы"), ("Ответ", "")):

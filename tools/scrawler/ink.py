@@ -501,7 +501,7 @@ class HandFormula(formula.FormulaWriter):
 
     def compose(self, tex, rng):
         parsed = formula.layout([tex])[0]
-        if not parsed or not parsed["ok"]:
+        if not parsed or not parsed.get("ok"):
             raise RuntimeError(f"Invalid formula: {tex}")
         if not hasattr(self, "_picker"):  # the marks alone, without the model's composer
             glyphs, marks = self._own_marks(parsed["glyphs"], rng)
@@ -559,6 +559,13 @@ def doubt_of(report):
     return total
 
 
+def invalid_formulas(texts):
+    """The formulas MathJax cannot lay out, all of them in one call: what HandFormula.compose rejects."""
+    if not texts:
+        return []
+    return [text for text, parsed in zip(texts, formula.layout(list(texts))) if not parsed or not parsed.get("ok")]
+
+
 def write_formula(writer, text, seed):
     """Compose a formula. While symbols stay doubtful, draw it again with other random numbers and keep the best."""
     best = None
@@ -586,7 +593,7 @@ def write_formula(writer, text, seed):
 
 def misread(text, guess):
     """Whether the recogniser's reading differs from the text by more than markup and look-alike letters."""
-    plain = lambda s: "".join(ch for ch in s if ch.isalnum()).translate(LOOK_ALIKE).lower()
+    plain = lambda s: "".join(ch for ch in s if ch.isalnum()).lower().translate(LOOK_ALIKE)  # capitals too
     return plain(text) != plain(guess)
 
 
@@ -616,30 +623,83 @@ def repeat_counts(pages):
                    for row in block.rows for part in row.parts)
 
 
-def rejected_items(work, items, fresh):
+def cache_problem(saved):
+    """What is wrong with a loaded strokes cache, or None when it can be used. A missing fingerprint is no problem:
+    the cache is rebuilt then, as before."""
+    listed = lambda value: isinstance(value, dict) and all(isinstance(group, list) for group in value.values())
+    items = saved.get("items") if isinstance(saved, dict) else None
+    if not isinstance(items, dict) or not all(listed(items.get(kind)) for kind in ("text", "math")):
+        return "the strokes must be listed per fragment under items.text and items.math"
+    unchecked = saved.get("unchecked", [])
+    if not isinstance(unchecked, list) or not all(isinstance(char, str) for char in unchecked):
+        return "unchecked must be a list of symbols"
+    return None
+
+
+def load_cache(path, fingerprint):
+    """work/ink-cache.json -> (items by kind, whether it is rebuilt, the symbols the classifier does not check).
+
+    A damaged file, or one of another shape, is named in an error instead of failing further on with a traceback.
+    """
+    empty = {"text": {}, "math": {}}
+    if not path.exists():
+        return empty, True, set()
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as exc:
+        raise ValueError(f"{path.name} is damaged: not valid JSON ({exc}). Move it away to draw everything anew.") from exc
+    problem = cache_problem(saved)
+    if problem:
+        raise ValueError(f"{path.name} is damaged or was written by another version of Scrawler ({problem}). "
+                         "Move it away to draw everything anew.")
+    if saved.get("fingerprint") != fingerprint:
+        return empty, True, set()
+    return saved["items"], False, set(saved.get("unchecked", []))
+
+
+def rejected_items(work, items, fresh, pending=()):
     """work/rejected.json names fragments to draw again: [{"kind", "text", "variant"?, "note"?}].
 
-    -> [(kind, text, variant, reroll)]. The file is renamed to rejected-applied-<hash>.json, so that
-    every entry is applied once. A rebuilt cache (fresh) already drew everything anew.
+    -> [(kind, text, variant, reroll)]. The file is only read here: apply_rejected() renames it once every
+    entry has been drawn and saved, so that an interrupted run keeps the request. A rebuilt cache (fresh)
+    draws everything anew, as does this run for a fragment that is not cached yet (pending): such entries
+    are skipped with a line on the console.
     """
     path = work / "rejected.json"
     if not path.exists():
         return []
-    entries = json.loads(path.read_text(encoding="utf-8-sig"))
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as exc:
+        raise ValueError(f"rejected.json is not valid JSON ({exc})") from exc
+    if not isinstance(entries, list):
+        raise ValueError(f"rejected.json must be a list of entries, not {type(entries).__name__}")
     redo = []
-    for entry in entries:
-        if fresh:
-            print(f"Cache rebuilt, drawn anew anyway: {entry['kind']} {entry['text'][:60]!r}")
+    for number, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict):
+            raise ValueError(f'rejected.json, entry {number}: must be an object with "kind" and "text"')
+        kind, text, variant = entry.get("kind"), entry.get("text"), entry.get("variant", 0)
+        if kind not in ("text", "math"):
+            raise ValueError(f'rejected.json, entry {number}: kind must be "text" or "math", not {kind!r}')
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"rejected.json, entry {number}: text must be a non-empty string")
+        if isinstance(variant, bool) or not isinstance(variant, int) or variant < 0:
+            raise ValueError(f"rejected.json, entry {number}: variant must be a whole number, 0 or more")
+        variants = items[kind].get(text)
+        if fresh or (not variants and (kind, text) in pending):
+            print(f"Drawn anew anyway ({'cache rebuilt' if fresh else 'not in the cache yet'}): {kind} {text[:60]!r}")
             continue
-        variants = items[entry["kind"]].get(entry["text"])
-        index = entry.get("variant", 0)
-        if not variants or not 0 <= index < len(variants):
-            raise ValueError(
-                f"rejected.json: the cache has no variant {index} of {entry['kind']} {entry['text']!r}"
-            )
-        redo.append((entry["kind"], entry["text"], index, variants[index].get("reroll", 0) + 1))
-    path.replace(work / f"rejected-applied-{sha256(path.read_bytes()).hexdigest()[:8]}.json")
+        if not variants or variant >= len(variants):
+            raise ValueError(f"rejected.json: the cache has no variant {variant} of {kind} {text!r}")
+        redo.append((kind, text, variant, variants[variant].get("reroll", 0) + 1))
     return redo
+
+
+def apply_rejected(work):
+    """work/rejected.json has been applied in full: rename it, so that every entry is applied once."""
+    path = work / "rejected.json"
+    if path.exists():
+        path.replace(work / f"rejected-applied-{sha256(path.read_bytes()).hexdigest()[:8]}.json")
 
 
 def seed_of(kind, text, variant, reroll=0):
@@ -660,24 +720,25 @@ def main():
                          + args.ref.read_bytes() + args.ref_text.read_bytes()).hexdigest()
     work = sources[0].parent
     cache = work / "ink-cache.json"
-    saved = json.loads(cache.read_text(encoding="utf-8")) if cache.exists() else {}
-    fresh = saved.get("fingerprint") != fingerprint
-    items = {"text": {}, "math": {}} if fresh else saved["items"]
+    items, fresh, unchecked = load_cache(cache, fingerprint)
     counts = repeat_counts(pages)
     todo = [(kind, text, min(4, counts[kind, text] or 1)) for kind, text in dict.fromkeys(requests(pages))]
     todo = [(kind, text, count) for kind, text, count in todo if len(items[kind].get(text, [])) < count]
-    redo = rejected_items(work, items, fresh)
+    redo = rejected_items(work, items, fresh, {(kind, text) for kind, text, _ in todo})
     if not todo and not redo:
         print("Using cached handwriting")
+        apply_rejected(work)
         return
 
+    # MathJax lays out every formula before any weights are loaded, and all bad ones are named at once.
+    invalid = invalid_formulas([text for kind, text, *_ in (*todo, *redo) if kind == "math"])
+    if invalid:
+        raise ValueError("Invalid formulas, correct the LaTeX: " + "; ".join(repr(text) for text in invalid))
     sample = np.load(args.ref).astype(np.float32)
     kinds = {kind for kind, _, _ in todo} | {kind for kind, *_ in redo}
     site = SiteModel() if "text" in kinds else None
     reference = site.reference(sample, args.ref_text.read_text(encoding="utf-8-sig").strip()) if site else None
     writer = HandFormula(TextModel(), sample, style_vector(load_style_net(), sample)) if "math" in kinds else None
-
-    unchecked = set()
 
     def generate(kind, text, seed):
         if kind == "text":
@@ -687,8 +748,11 @@ def main():
         return result
 
     def save():
+        document = {"fingerprint": fingerprint, "items": items}
+        if unchecked:
+            document["unchecked"] = sorted(unchecked)  # the cache's own symbols and those of this run
         temp = cache.with_suffix(".tmp")
-        temp.write_text(json.dumps({"fingerprint": fingerprint, "items": items}, ensure_ascii=False), encoding="utf-8")
+        temp.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
         temp.replace(cache)
 
     for i, (kind, text, count) in enumerate(todo, 1):
@@ -703,6 +767,7 @@ def main():
         items[kind][text][variant] = result
         print(f"Drawn again {kind}: {text[:68]} (variant {variant}, reroll {reroll})", flush=True)
         save()
+    apply_rejected(work)  # every fragment of the request is drawn and saved
     doubtful = sum(1 for variants in items["math"].values() for item in variants if item.get("risk"))
     misreads = sum(1 for variants in items["text"].values() for item in variants if item.get("misread"))
     print(f"Handwriting: {sum(map(len, items['math'].values()))} formulas, {sum(map(len, items['text'].values()))} text fragments; "

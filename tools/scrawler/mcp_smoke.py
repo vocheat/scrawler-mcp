@@ -3,10 +3,11 @@
     tools/scrawler/mcp/.venv/bin/python tools/scrawler/mcp_smoke.py [--check-only] [--minimal-path] [--timeout 1800]
 
 Run it with the interpreter of tools/scrawler/mcp/.venv. It starts mcp_server.py over stdio
-in a new process, lists the tools, validates and generates one page, and opens the PNG
-through inspect_image. With --minimal-path the server is started with a PATH that holds
-only system folders, the way a desktop client launches it. Generation then depends on the
-program locations saved by install.py.
+in a new process, lists the tools, validates the pages, checks their layout and continues the
+same job with resume_job_id for the export, so the model writes the strokes once. Then it draws
+one formula again and opens the PNGs through the tools. With --minimal-path the server is
+started with a PATH that holds only system folders, the way a desktop client launches it.
+Generation then depends on the program locations saved by install.py.
 """
 
 import argparse
@@ -27,7 +28,7 @@ from PIL import Image
 import runtime
 
 TOOLS = Path(__file__).resolve().parent
-TOOLS_EXPECTED = {"validate_pages", "generate_pages", "inspect_image"}
+TOOLS_EXPECTED = {"validate_pages", "generate_pages", "redraw_fragments", "inspect_image"}
 REQUEST = {
     "title": "Пробный лист",
     "pages": ["// @page id=01 format=A4\n// @block id=B01 role=setup task=1\n1\n\n"
@@ -72,10 +73,14 @@ async def run(args) -> dict:
             summary = {"server": startup.serverInfo.name, "tools": sorted(TOOLS_EXPECTED),
                        "validation": valid.structuredContent, "layout_check": checked.structuredContent["status"]}
             if not args.check_only:
-                generated = await client.call_tool("generate_pages", dict(REQUEST, timeout_seconds=args.timeout))
+                # The strokes of the layout check are kept: the same job continues with the export.
+                generated = await client.call_tool(
+                    "generate_pages", dict(REQUEST, resume_job_id=checked.structuredContent["job_id"],
+                                           timeout_seconds=args.timeout))
                 require(not generated.isError, str(generated))
                 data = generated.structuredContent
-                require(data["status"] == "generated", str(data))
+                require(data["status"] == "generated" and data["resumed"] is True
+                        and data["job_id"] == checked.structuredContent["job_id"], str(data)[:2000])
                 image = await client.call_tool("inspect_image", {"job_id": data["job_id"], "filename": "page1.png"})
                 picture = next(item for item in image.content if isinstance(item, ImageContent))
                 raw = base64.b64decode(picture.data)
@@ -86,10 +91,35 @@ async def run(args) -> dict:
                             f"Unexpected PNG size {rendered.size}")
                 summary.update(
                     generated={key: data[key] for key in
-                               ("status", "job_id", "pages_pdf", "reference", "exit_code", "unchecked_symbols")},
+                               ("status", "job_id", "resumed", "pages_pdf", "reference", "exit_code", "unchecked_symbols")},
                     quality=data["report"]["quality"]["summary"],
                     recognition_warnings=len(data["report"]["recognition_warnings"]),
                     review_sheets=[Path(path).name for path in data["review_sheets"]])
+                # The first formula of the page, below the task number row, is drawn again in the same job.
+                piece = next(piece for row in data["report"]["pages"][0]["rows"][1:] for piece in row["pieces"]
+                             if piece["kind"] == "math")
+                drawn = await client.call_tool("redraw_fragments", {
+                    "job_id": data["job_id"], "fragments": [{"page": 1, "text": piece["text"]}], "timeout_seconds": args.timeout})
+                require(not drawn.isError, str(drawn))
+                again = drawn.structuredContent
+                require(again["status"] == "generated" and again["job_id"] == data["job_id"], str(again)[:2000])
+                require([(found["kind"], found["text"], found["variant"]) for found in again["redrawn"]]
+                        == [("math", piece["text"], piece["variant"])], str(again["redrawn"]))
+                require(any(isinstance(item, ImageContent) for item in drawn.content), "redraw_fragments returned no PNG")
+                # The pages keep the scale of the earlier report; the answer stays within its limits and says
+                # where each drawn fragment is now.
+                require(again["scale_changed"] is False and again["size_factor_before"] == again["size_factor_after"]
+                        and again["density_before"] == again["density_after"], str(again)[:2000])
+                require(again["pages_omitted"] == 0 and again["crops_omitted"] == 0 and again["cache_rebuilt"] is False,
+                        str({key: again.get(key) for key in ("pages_omitted", "crops_omitted", "cache_rebuilt")}))
+                require(all(isinstance(found.get("now"), dict) for found in again["redrawn"]), str(again["redrawn"]))
+                before = Path(again["previous_output"], "page1.png").read_bytes()
+                after = Path(data["output_dir"], "page1.png").read_bytes()
+                require(before != after, "The page did not change after the formula was drawn again")
+                require(again["report"]["pages"][0]["rows"][0]["pieces"][0]["text"] == "1", "The task number is gone")
+                summary.update(redrawn={key: again[key] for key in ("redrawn", "previous_output", "also_changed_pages",
+                                                                   "scale_changed", "check_seeds")},
+                               redraw_quality=again["report"]["quality"]["summary"])
             return summary
 
 

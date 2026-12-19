@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,9 +19,15 @@ import install
 import runtime
 
 MCP_VENV = "tools/scrawler/mcp/.venv"
-INSTALLING = {"clone", "venv", "pip", "--site", "ci"}  # command words that install something
+FETCH_WEIGHTS = os.fspath(install.FETCH_WEIGHTS_SCRIPT)  # the command word that fetches the weights
+INSTALLING = {"clone", "venv", "pip", FETCH_WEIGHTS, "ci"}  # command words that install something
 STEPS = INSTALLING | {"checkout"}
 TWO_WEIGHTS = "ckpt/a.pt\nckpt/b.pt\n"
+DOWNLOADING = (f"Downloading noncommercial Scrawler-open weights at revision {install.WEIGHTS_REVISION}. "
+               f"Terms: {install.WEIGHTS_URL}")
+UNRECORDED = ("Scrawler-open weights: revision not recorded. Run install.py to fetch revision "
+              f"{install.WEIGHTS_REVISION}.")
+PYMUPDF = runtime.EXPORT[runtime.EXPORT.index("--with") + 1]  # the first pinned package of the export command
 
 
 def make_link(target, link):
@@ -79,8 +86,10 @@ class Machine:
             self.installed.add(command[command.index("--python") + 1])
         elif "ci" in command:
             self.installed.add("mathjax")
-        elif "--site" in command and self.arrives:
+        elif FETCH_WEIGHTS in command and self.arrives:
             self.missing = ""
+        elif os.fspath(install.CHECK_WEIGHTS_SCRIPT) in command:
+            stdout = self.missing
         elif "-c" in command:
             stdout, code = self.probe(command[command.index("-c") + 1], command[0])
         elif "-e" in command:
@@ -88,14 +97,18 @@ class Machine:
         return subprocess.CompletedProcess(command, code, stdout, "")
 
     def probe(self, code, program):
-        if code == install.CHECK_WEIGHTS:
-            return self.missing, 0
         if code == install.TORCH_BUILD:
             build = dict(torch_version="2.9.1+cpu", cuda_available=False, cuda_build=self.cuda_build, mps_available=True)
             return json.dumps(build) + "\n", 0 if program in self.installed else 1
         if code in (install.MODEL_MODULES, install.CHECK_MCP):
             return "", 0 if program in self.installed else 1
         return "", 0  # the environment check and the export check
+
+    def provide(self, name):
+        """The program exists as a file that starts, so that a later run finds it where the record says."""
+        program = Path(self.programs[name])
+        self.create(program)
+        program.chmod(0o755)
 
     def main(self, *options):
         """-> (exit code, stdout, stderr) of install.py run on this machine."""
@@ -143,10 +156,11 @@ class RecordTest(TemporaryFolder):
             program.parent.mkdir(exist_ok=True)
             program.touch()
             program.chmod(0o755)
-        install.write_record(record, install.MODEL_COMMIT, {"uv": uv, "node": node})
+        install.write_record(record, install.MODEL_COMMIT, install.WEIGHTS_REVISION, {"uv": uv, "node": node})
         tools = {"uv": str(uv), "node": str(node)}
         self.assertEqual(json.loads(record.read_text(encoding="utf-8")),
-                         {"model_commit": install.MODEL_COMMIT, "tools": tools})
+                         {"model_commit": install.MODEL_COMMIT, "weights_revision": install.WEIGHTS_REVISION,
+                          "tools": tools})
         self.assertIn('\n  "model_commit"', record.read_text(encoding="utf-8"))  # json.dumps(..., indent=2)
         self.assertEqual(runtime.installed_tools(record), {"uv": uv, "node": node})
         self.assertEqual(runtime.tool_path("uv", record), str(uv))  # the recorded file before PATH
@@ -157,6 +171,21 @@ class RecordTest(TemporaryFolder):
         record.write_text("{not json", encoding="utf-8")
         self.assertEqual((runtime.installed_tools(record), runtime.tool_path("uv", record)),
                          ({}, shutil.which("uv")))  # a damaged record is no record
+        self.assertEqual((runtime.read_record(record), install.recorded_weights_revision(record)), ({}, None))
+
+    def test_the_weights_revision_is_read_from_the_record_only_where_one_was_written(self):
+        record = self.root / ".scrawler-install.json"
+        self.assertEqual(install.recorded_weights_revision(record), None)  # no record at all
+        # A record of an earlier install.py, which did not pin the weights: its tools still count.
+        tools = {"uv": str(self.root / "uv"), "node": str(self.root / "node")}
+        record.write_text(json.dumps({"model_commit": install.MODEL_COMMIT, "tools": tools}), encoding="utf-8")
+        self.assertEqual((runtime.read_record(record), install.recorded_weights_revision(record)),
+                         ({"model_commit": install.MODEL_COMMIT, "tools": tools}, None))
+        self.assertEqual(runtime.installed_tools(record), {name: Path(path) for name, path in tools.items()})
+        install.write_record(record, install.MODEL_COMMIT, "0" * 40, {})
+        self.assertEqual(install.recorded_weights_revision(record), "0" * 40)
+        record.write_text(json.dumps(["not", "a", "document"]), encoding="utf-8")
+        self.assertEqual((runtime.read_record(record), install.recorded_weights_revision(record)), ({}, None))
 
     def test_programs_come_from_the_record_then_from_path_as_absolute_paths(self):
         record = self.root / ".scrawler-install.json"
@@ -170,7 +199,7 @@ class RecordTest(TemporaryFolder):
                 program.parent.mkdir(exist_ok=True)
                 program.touch()
                 program.chmod(0o755)
-            install.write_record(record, install.MODEL_COMMIT, {"uv": uv, "node": node})
+            install.write_record(record, install.MODEL_COMMIT, install.WEIGHTS_REVISION, {"uv": uv, "node": node})
             programs, gone = install.find_programs(record)
             self.assertEqual((programs["uv"], programs["node"], gone), (uv, node, []))
             uv.unlink()
@@ -229,14 +258,64 @@ class ParsingTest(TemporaryFolder):
         self.assertEqual(install.parse_missing_weights(""), [])
 
     def test_weight_check_lists_missing_and_empty_files_of_a_fake_downloader(self):
-        model = self.root / "model"
+        model = self.root / "модель"
         model.mkdir()
-        (model / "download_weights.py").write_text('WRITER = ["a.pt", "b.pt"]\nSITE = ["sub/c.pt"]\n',
-                                                   encoding="utf-8")
+        downloader = model / "download_weights.py"
+        downloader.write_text(
+            'WRITER = ["a.pt", "b.pt"]\n'
+            'SITE = ["sub/c.pt"]\n'
+            'TRACER = ["optional.pt"]\n'
+            'if __name__ == "__main__":\n'
+            '    raise RuntimeError("The check must not run the download")\n',
+            encoding="utf-8",
+        )
         (model / "a.pt").write_bytes(b"weights")
-        (model / "b.pt").touch()
-        self.assertEqual(install.missing_weights(sys.executable, model / "download_weights.py", "Failed"),
-                         [str(model / "b.pt"), str(model / "sub" / "c.pt")])
+        empty_weight, missing_weight = model / "b.pt", model / "sub" / "c.pt"
+        empty_weight.touch()
+        self.assertEqual(install.missing_weights(sys.executable, downloader, "Failed"),
+                         [str(empty_weight), str(missing_weight)])
+        empty_weight.write_bytes(b"weights")
+        missing_weight.parent.mkdir()
+        missing_weight.write_bytes(b"weights")
+        self.assertEqual(install.missing_weights(sys.executable, downloader, "Failed"), [])
+
+    def test_weights_fetch_asks_the_hub_for_the_revision_and_the_writer_and_site_files_of_a_fake_downloader(self):
+        model = self.root / "модель"
+        model.mkdir()
+        downloader = model / "download_weights.py"
+        downloader.write_text(
+            'REPO = "someone/weights"\n'
+            'WRITER = ["a.pt", "b.pt"]\n'
+            'SITE = ["sub/c.pt"]\n'
+            'TRACER = ["optional.pt"]\n'
+            'BILINGUAL = ["english.pt"]\n'
+            'if __name__ == "__main__":\n'
+            '    raise RuntimeError("The fetch must not run the download of the downloader")\n',
+            encoding="utf-8",
+        )
+        hub, log = self.root / "hub", self.root / "snapshot.json"
+        hub.mkdir()
+        (hub / "huggingface_hub.py").write_text(
+            'import json, os\n'
+            'def snapshot_download(repo, **options):\n'
+            '    with open(os.environ["FAKE_SNAPSHOT"], "w", encoding="utf-8") as log:\n'
+            '        json.dump([repo, options], log)\n',
+            encoding="utf-8",
+        )
+        python = Path(sys.executable)
+        self.assertEqual(install.weights_download(python, downloader),
+                         [python, "-I", "-B", "-X", "utf8", install.FETCH_WEIGHTS_SCRIPT, downloader,
+                          install.WEIGHTS_REVISION])
+        # The fake Hub stands in through PYTHONPATH, which -I ignores: the same script, started without the flag.
+        revision = "b" * 40
+        command = [python, "-B", "-X", "utf8", install.FETCH_WEIGHTS_SCRIPT, downloader, revision]
+        with (self.root / "stderr.log").open("w", encoding="utf-8") as handle, patch.object(sys, "stderr", handle):
+            install.step(command, "Failed", env={**os.environ, "PYTHONPATH": str(hub), "FAKE_SNAPSHOT": str(log)})
+        self.assertEqual((self.root / "stderr.log").read_text(encoding="utf-8"),
+                         f"weights of revision {revision} are in {model}\n")
+        self.assertEqual(json.loads(log.read_text(encoding="utf-8")),
+                         ["someone/weights", {"revision": revision, "allow_patterns": ["a.pt", "b.pt", "sub/c.pt"],
+                                              "local_dir": str(model)}])
 
     def test_torch_build_comes_from_the_last_line_of_the_probe(self):
         build = dict(torch_version="2.9.1", cuda_available=True, cuda_build="12.8", mps_available=False)
@@ -271,7 +350,7 @@ class ParsingTest(TemporaryFolder):
         self.assertIsNone(install.batch_fallback([str(npm.with_name("npm")), "ci"], node))  # not a batch file
 
     def test_probes_are_valid_python_and_cover_the_ps1_checks(self):
-        for snippet in (install.CHECK_VENV, install.MODEL_MODULES, install.TORCH_BUILD, install.CHECK_WEIGHTS,
+        for snippet in (install.CHECK_VENV, install.MODEL_MODULES, install.TORCH_BUILD,
                         install.CHECK_MCP, install.CHECK_EXPORT):
             compile(snippet, "<probe>", "exec")
         self.assertTrue(install.TORCH_BUILD.startswith(install.MODEL_MODULES))
@@ -280,27 +359,49 @@ class ParsingTest(TemporaryFolder):
         self.assertEqual(install.CHECK_VENV,
                          "import os, sys; sys.exit(0 if sys.version_info[:2] == (3, 12) "
                          "and sys.prefix != sys.base_prefix and os.path.samefile(sys.prefix, sys.argv[1]) else 1)")
-        self.assertIn("for name in manifest['WRITER'] + manifest['SITE']", install.CHECK_WEIGHTS)
 
     def test_result_has_the_documented_shape_and_ascii_json(self):
         build = dict(torch_version="2.9.1+cu128", cuda_available=True, cuda_build="12.8", mps_available=False)
         folder = self.root / "инструменты"
         uv, node, python, server = (folder / name for name in ("uv", "node", "python", "mcp_server.py"))
-        result = install.result_document(build, {"uv": uv, "node": node}, python, server)
-        self.assertEqual(list(result), ["status", "model_commit", "weights_terms", "torch_version", "cuda_available",
-                                        "cuda_build", "mps_available", "tools", "mcp"])
+        result = install.result_document(build, {"uv": uv, "node": node}, python, server, install.WEIGHTS_REVISION)
+        self.assertEqual(list(result), ["status", "model_commit", "weights_revision", "weights_terms", "torch_version",
+                                        "cuda_available", "cuda_build", "mps_available", "tools", "mcp"])
         self.assertEqual(result["mcp"], {"command": str(python), "args": [str(server)],
                                          "working_directory": str(runtime.ROOT)})
-        self.assertEqual((result["status"], result["weights_terms"]), ("ready", install.WEIGHTS_URL))
+        self.assertEqual((result["status"], result["weights_revision"], result["weights_terms"]),
+                         ("ready", install.WEIGHTS_REVISION, install.WEIGHTS_URL))
         self.assertEqual({key: result[key] for key in build}, build)
         text = json.dumps(result, indent=2)
         text.encode("ascii")
         self.assertEqual(json.loads(text)["tools"], {"uv": str(uv), "node": str(node)})
         lines = install.summary(result).splitlines()
-        self.assertEqual(len(lines), 4)
+        self.assertEqual(len(lines), 5)
         self.assertEqual(lines[0], "Scrawler is ready. PyTorch 2.9.1+cu128, CUDA available True, MPS available False.")
         self.assertEqual(lines[1], f"Scrawler-open weight terms: {install.WEIGHTS_URL}")
-        self.assertEqual(lines[3], f'"{python}" "{server}"')
+        self.assertEqual(lines[2], f"Scrawler-open weights: revision {install.WEIGHTS_REVISION}.")
+        self.assertEqual(lines[4], f'"{python}" "{server}"')
+        result = install.result_document(build, {"uv": uv, "node": node}, python, server, None)  # a check, no record
+        self.assertEqual(json.loads(json.dumps(result))["weights_revision"], None)
+        self.assertEqual(install.summary(result).splitlines()[2], UNRECORDED)
+
+
+class PinningTest(unittest.TestCase):
+    """What a result depends on outside this repository: the export dependencies, the weights and the CI actions."""
+
+    def test_export_dependencies_are_pinned_to_the_versions_the_export_was_checked_with(self):
+        requirements = [runtime.EXPORT[index + 1] for index, word in enumerate(runtime.EXPORT) if word == "--with"]
+        self.assertEqual(requirements, ["pymupdf==2.3", "pillow==13.0.0"])
+
+    def test_weights_revision_is_a_commit_hash_of_the_hub(self):
+        self.assertRegex(install.WEIGHTS_REVISION, r"^[0-9a-f]{40}$")
+
+    def test_ci_actions_are_pinned_to_the_commit_of_their_version(self):
+        workflow = (runtime.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        uses = re.findall(r"^ +- uses: (\S+)@(\S+) +# (v[\d.]+)$", workflow, re.M)
+        self.assertEqual(len(uses), len(re.findall(r"^ +- uses: ", workflow, re.M)))
+        for action, commit, version in uses:
+            self.assertRegex(commit, r"^[0-9a-f]{40}$", action)
 
 
 class ProcessTest(TemporaryFolder):
@@ -368,8 +469,9 @@ class SimulatedInstallationTest(TemporaryFolder):
         model_python = runtime.environment_python(machine.root / "model/.venv")
         server = str(machine.root / "tools/scrawler/mcp_server.py")
         self.assertEqual(json.loads(out), {
-            "status": "ready", "model_commit": install.MODEL_COMMIT, "weights_terms": install.WEIGHTS_URL,
-            "torch_version": "2.9.1+cpu", "cuda_available": False, "cuda_build": None, "mps_available": True,
+            "status": "ready", "model_commit": install.MODEL_COMMIT, "weights_revision": None,
+            "weights_terms": install.WEIGHTS_URL, "torch_version": "2.9.1+cpu", "cuda_available": False,
+            "cuda_build": None, "mps_available": True,
             "tools": {"uv": machine.programs["uv"], "node": machine.programs["node"]},
             "mcp": {"command": str(python), "args": [server], "working_directory": str(machine.root)}})
         probed = [command[0] for command in machine.commands]
@@ -382,14 +484,61 @@ class SimulatedInstallationTest(TemporaryFolder):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(out.splitlines()[0], "Scrawler is ready. PyTorch 2.9.1+cpu, CUDA available False, "
                                               "MPS available True.")
+        self.assertEqual(out.splitlines()[2], UNRECORDED)  # no run has recorded a revision of these weights yet
         self.assertEqual(out.splitlines()[-1], f'"{python}" "{server}"')
+
+    def test_a_check_reports_the_recorded_weights_revision_and_refuses_another_one_without_fetching(self):
+        machine = self.machine("revision")
+        machine.checkout()
+        for name in ("uv", "node"):
+            machine.provide(name)
+        record, old = machine.root / ".scrawler-install.json", "0" * 40
+        tools = {name: machine.programs[name] for name in ("uv", "node")}
+        # A record of an earlier install.py names weights but no revision; a check passes and fetches nothing.
+        earlier = json.dumps({"model_commit": install.MODEL_COMMIT, "tools": tools})
+        install.write_record(record, install.MODEL_COMMIT, install.WEIGHTS_REVISION, tools)
+        pinned = record.read_text(encoding="utf-8")
+        install.write_record(record, install.MODEL_COMMIT, old, tools)
+        another = record.read_text(encoding="utf-8")
+        for text, revision in ((earlier, None), (pinned, install.WEIGHTS_REVISION)):
+            record.write_text(text, encoding="utf-8")
+            code, out, err = machine.main("--check-only", "--json")
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out)["weights_revision"], revision)
+            self.assertEqual(record.read_text(encoding="utf-8"), text)  # a check never writes the record
+        record.write_text(another, encoding="utf-8")
+        code, out, err = machine.main("--check-only", "--json")
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, f"ERROR: Scrawler-open weights are recorded at revision {old}. "
+                              f"Expected {install.WEIGHTS_REVISION}. Run install.py to download them.\n")
+        self.assertEqual(record.read_text(encoding="utf-8"), another)
+        self.assertFalse(any(FETCH_WEIGHTS in command for command in machine.commands))
+        # A complete installation of another revision is brought to the pinned one, then recorded.
+        code, out, err = machine.main("--json")
+        self.assertEqual((code, err), (0, DOWNLOADING + "\n"))
+        model_python = runtime.environment_python(machine.root / "model/.venv")
+        self.assertEqual(self.ran(machine, FETCH_WEIGHTS),
+                         [[str(model_python), "-I", "-B", "-X", "utf8", FETCH_WEIGHTS,
+                           str(machine.root / "model/download_weights.py"), install.WEIGHTS_REVISION]])
+        self.assertEqual(json.loads(record.read_text(encoding="utf-8")),
+                         {"model_commit": install.MODEL_COMMIT, "weights_revision": install.WEIGHTS_REVISION,
+                          "tools": tools})
+        self.assertEqual(json.loads(out)["weights_revision"], install.WEIGHTS_REVISION)
 
     def test_a_second_run_keeps_what_works_and_refreshes_only_the_mcp_side_and_the_record(self):
         machine = self.machine("again")
         machine.checkout()
+        for name in ("uv", "node"):
+            machine.provide(name)
+        code, out, err = machine.main("--json")
+        self.assertEqual((code, err), (0, DOWNLOADING + "\n"))  # weights without a recorded revision are aligned once
+        self.assertEqual(len(self.ran(machine, FETCH_WEIGHTS)), 1)
+        self.assertEqual(json.loads(out)["weights_revision"], install.WEIGHTS_REVISION)
+        count = len(machine.commands)
         code, out, err = machine.main("--json")
         self.assertEqual((code, err), (0, ""))
-        self.assertFalse(any((INSTALLING - {"pip"}) & set(command) for command in machine.commands))
+        self.assertFalse(any((INSTALLING - {"pip"}) & set(command) for command in machine.commands[count:]))
+        machine.commands = machine.commands[count:]  # the second run only
         uv = machine.programs["uv"]
         python, server = runtime.environment_python(machine.root / MCP_VENV), machine.root / "tools/scrawler/mcp_server.py"
         self.assertEqual(self.ran(machine, "pip", "install"),
@@ -398,7 +547,8 @@ class SimulatedInstallationTest(TemporaryFolder):
         record = machine.root / ".scrawler-install.json"
         tools = {"uv": machine.programs["uv"], "node": machine.programs["node"]}
         self.assertEqual(json.loads(record.read_text(encoding="utf-8")),
-                         {"model_commit": install.MODEL_COMMIT, "tools": tools})
+                         {"model_commit": install.MODEL_COMMIT, "weights_revision": install.WEIGHTS_REVISION,
+                          "tools": tools})
         self.assertEqual(runtime.installed_tools(record), {name: Path(path) for name, path in tools.items()})
         self.assertEqual(json.loads(out)["tools"], tools)
 
@@ -406,10 +556,9 @@ class SimulatedInstallationTest(TemporaryFolder):
         machine = self.machine("fresh", missing=TWO_WEIGHTS)
         machine.create(machine.root / "tools/scrawler/mcp_server.py")
         code, out, err = machine.main("--json", "--torch-backend", "cpu")
-        self.assertEqual((code, err), (0, "Downloading noncommercial Scrawler-open weights. Terms: "
-                                          + install.WEIGHTS_URL + "\n"))
+        self.assertEqual((code, err), (0, DOWNLOADING + "\n"))
         self.assertEqual([next(iter(STEPS & set(command))) for command in machine.commands if STEPS & set(command)],
-                         ["clone", "checkout", "venv", "venv", "pip", "--site", "ci", "pip"])
+                         ["clone", "checkout", "venv", "venv", "pip", FETCH_WEIGHTS, "ci", "pip"])
         root, programs = machine.root, machine.programs
         model_venv, mcp_venv = root / "model/.venv", root / MCP_VENV
         model_python, mcp_python = runtime.environment_python(model_venv), runtime.environment_python(mcp_venv)
@@ -427,13 +576,17 @@ class SimulatedInstallationTest(TemporaryFolder):
         self.assertEqual(self.ran(machine, "--torch-backend"),
                          [[programs["uv"], "pip", "install", "--python", str(model_python), "--torch-backend", "cpu",
                            "-r", str(root / "model/requirements.txt")]])
-        download, = self.ran(machine, "--site")
-        self.assertEqual(download, [str(model_python), "-B", "-X", "utf8", str(root / "model/download_weights.py"), "--site"])
+        download, = self.ran(machine, FETCH_WEIGHTS)
+        self.assertEqual(download, [str(model_python), "-I", "-B", "-X", "utf8", FETCH_WEIGHTS,
+                                    str(root / "model/download_weights.py"), install.WEIGHTS_REVISION])
         environments = [options.get("env") for options in machine.options]
         self.assertEqual([env is not None for env in environments],
                          [command == download for command in machine.commands])
         self.assertEqual(environments[machine.commands.index(download)], {**os.environ, install.XET: "1"})
-        self.assertEqual(sum(install.CHECK_WEIGHTS in command for command in machine.commands), 2)  # before and after
+        weight_script = str(install.CHECK_WEIGHTS_SCRIPT)
+        checks = self.ran(machine, weight_script)
+        self.assertEqual(checks, 2 * [[str(model_python), "-I", "-B", "-X", "utf8", weight_script,
+                                      str(root / "model/download_weights.py")]])
         self.assertEqual(self.ran(machine, "--prefix"), [[programs["npm"], "--prefix", str(mathjax), "ci"]])
         self.assertEqual(self.ran(machine, "--requirements"),
                          [[programs["uv"], "pip", "install", "--python", str(mcp_python), "--requirements", str(server)]])
@@ -442,6 +595,10 @@ class SimulatedInstallationTest(TemporaryFolder):
         self.assertEqual(checks, 2 * [[programs["node"], "-e", install.CHECK_MATHJAX, mathjax_file]])
         tools = {"uv": programs["uv"], "node": programs["node"]}
         self.assertEqual(json.loads(out)["tools"], tools)
+        self.assertEqual(json.loads(out)["weights_revision"], install.WEIGHTS_REVISION)
+        self.assertEqual(json.loads((root / ".scrawler-install.json").read_text(encoding="utf-8")),
+                         {"model_commit": install.MODEL_COMMIT, "weights_revision": install.WEIGHTS_REVISION,
+                          "tools": tools})
         self.assertEqual(runtime.installed_tools(root / ".scrawler-install.json"),
                          {name: Path(path) for name, path in tools.items()})
 
@@ -451,7 +608,7 @@ class SimulatedInstallationTest(TemporaryFolder):
         with patch.dict(os.environ, {install.XET: "0"}):
             code, out, err = machine.main("--json")
         self.assertEqual(code, 0, err)
-        download, = self.ran(machine, "--site")
+        download, = self.ran(machine, FETCH_WEIGHTS)
         self.assertIsNone(machine.options[machine.commands.index(download)].get("env"))
 
     def test_expected_failures_are_one_line_on_stderr_with_exit_code_1(self):
@@ -502,7 +659,7 @@ class SimulatedInstallationTest(TemporaryFolder):
              complete, (),
              lambda m: "Required weight files are missing or empty: ckpt/a.pt, ckpt/b.pt. "
                        "Run install.py to download them."),
-            ("download fails", ("--json",), {"missing": TWO_WEIGHTS}, complete, ("--site",),
+            ("download fails", ("--json",), {"missing": TWO_WEIGHTS}, complete, (FETCH_WEIGHTS,),
              lambda m: "Could not download Scrawler-open weights (exit 1)."),
             ("version unreadable", ("--check-only", "--json"), {}, complete, ("rev-parse",),
              lambda m: f"Could not read the Scrawler-open version at '{m.root / model}' (exit 1)."),
@@ -517,10 +674,9 @@ class SimulatedInstallationTest(TemporaryFolder):
              lambda m: "Could not install MathJax (exit 1)."),
             ("MCP dependencies fail", ("--json",), {}, complete, ("--requirements",),
              lambda m: "Could not install MCP server dependencies (exit 1)."),
-            ("export probe fails", ("--json",), {}, complete, ("pymupdf",),
+            ("export probe fails", ("--json",), {}, complete, (PYMUPDF,),
              lambda m: "Could not prepare PDF export dependencies (exit 1)."),
         ]
-        downloading = f"Downloading noncommercial Scrawler-open weights. Terms: {install.WEIGHTS_URL}"
         for index, (name, options, state, fixture, failing, expected) in enumerate(rows):
             with self.subTest(name=name):
                 machine = self.machine(f"failure{index}", **state)
@@ -530,7 +686,7 @@ class SimulatedInstallationTest(TemporaryFolder):
                 self.assertEqual((code, out), (1, ""))
                 # The line about the download is progress on stderr, not part of the error.
                 self.assertEqual(err.splitlines(),
-                                 [downloading] * any("--site" in command for command in machine.commands)
+                                 [DOWNLOADING] * any(FETCH_WEIGHTS in command for command in machine.commands)
                                  + ["ERROR: " + expected(machine)])
                 self.assertFalse((machine.root / ".scrawler-install.json").exists())  # written only at the very end
                 self.assertEqual([path.name for path in machine.root.iterdir()
@@ -538,7 +694,7 @@ class SimulatedInstallationTest(TemporaryFolder):
                 if name in ("clone fails", "checkout fails"):
                     self.assertEqual([path.name for path in machine.root.iterdir()], ["tools"])  # staging removed
                 if name in ("download fails", "weights still missing after the download"):
-                    self.assertEqual(len(self.ran(machine, "--site")), 1)
+                    self.assertEqual(len(self.ran(machine, FETCH_WEIGHTS)), 1)
 
     def test_a_cuda_build_stops_a_cpu_installation_before_anything_is_changed(self):
         machine = self.machine("cuda", cuda_build="12.8", missing=TWO_WEIGHTS)
@@ -558,7 +714,8 @@ class SimulatedInstallationTest(TemporaryFolder):
         node.chmod(0o755)
         record = machine.root / ".scrawler-install.json"
         moved = machine.root / "moved" / "uv"
-        install.write_record(record, install.MODEL_COMMIT, {"uv": moved, "node": Path(machine.programs["node"])})
+        install.write_record(record, install.MODEL_COMMIT, install.WEIGHTS_REVISION,
+                             {"uv": moved, "node": Path(machine.programs["node"])})
         before = record.read_text(encoding="utf-8")
         code, out, err = machine.main("--check-only", "--json")
         self.assertEqual((code, err), (0, f"WARNING: the recorded uv at '{moved}' is gone. "
@@ -583,7 +740,7 @@ class SimulatedInstallationTest(TemporaryFolder):
         machine.refused.add(str(npm))
         mathjax = machine.root / "model/tools/mathjax"
         code, out, err = machine.main("--json")
-        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((code, err), (0, DOWNLOADING + "\n"))  # a first run, the revision is not recorded yet
         # The shim is tried as found first; only a program Python cannot start goes through node.
         self.assertEqual(self.ran(machine, "ci"), [[str(npm), "--prefix", str(mathjax), "ci"],
                                                   [machine.programs["node"], str(script), "--prefix", str(mathjax), "ci"]])
@@ -595,7 +752,8 @@ class SimulatedInstallationTest(TemporaryFolder):
         machine.refused.add(str(npm))
         code, out, err = machine.main("--json")
         self.assertEqual((code, out), (1, ""))
-        self.assertEqual(err, "ERROR: Could not install MathJax (batch files are not started with arguments).\n")
+        self.assertEqual(err, DOWNLOADING + "\nERROR: Could not install MathJax "
+                                             "(batch files are not started with arguments).\n")
 
 
 if __name__ == "__main__":

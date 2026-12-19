@@ -66,16 +66,18 @@ uv run --no-project --python 3.12 tools/scrawler/install.py
 
 1. скачивает в `model/` закреплённую версию Scrawler-open, с которой проверена совместимость;
 2. создаёт два окружения Python 3.12: `model/.venv` для модели и `tools/scrawler/mcp/.venv` для MCP-сервера;
-3. ставит PyTorch, зависимости модели и сервера, а также `pymupdf` и `pillow` для экспорта;
-4. скачивает с Hugging Face веса `--site`: модели страниц и компоненты для русского текста, включая распознаватель;
+3. ставит PyTorch, зависимости модели и сервера, а также закреплённые `pymupdf` 2.3 и `pillow` 13.0.0 для экспорта;
+4. скачивает с Hugging Face веса `--site`: модели страниц и компоненты для русского текста, включая распознаватель, фиксированной ревизии;
 5. ставит MathJax, который рассчитывает расположение элементов формул;
-6. запоминает найденные пути к `uv` и `node` в `.scrawler-install.json` и печатает готовую команду запуска MCP-сервера.
+6. запоминает найденные пути к `uv` и `node` и ревизию весов в `.scrawler-install.json` и печатает готовую команду запуска MCP-сервера.
 
 Повторный запуск безопасен: готовые части пропускаются. Параметры:
 
 - `--json` печатает результат одним документом JSON, прогресс идёт в stderr; `status: ready` означает готовность;
 - `--check-only` только проверяет модель, окружения, веса, MathJax и сохранённые пути, ничего не устанавливая;
 - `--torch-backend cpu` выбирает CPU-сборку PyTorch для нового окружения модели. Существующая рабочая установка PyTorch сохраняется.
+
+Веса скачиваются не веткой main, а коммитом из `WEIGHTS_REVISION` в `tools/scrawler/install.py`: две машины с одной версией пайплайна получают одни и те же веса, и пороги распознавателя настроены именно на них. Ревизия сохраняется в `.scrawler-install.json` и выводится установщиком (поле `weights_revision` в `--json`). Установка, сделанная до закрепления ревизии, проходит `--check-only` без перекачки; очередной запуск без `--check-only` сверяет файлы с закреплённой ревизией и записывает её — уже соответствующие файлы не скачиваются заново. Чтобы перейти на новую ревизию, замените значение `WEIGHTS_REVISION` на поле `sha` из https://huggingface.co/api/models/levossadtchi/Scrawler-open и запустите установщик: `--check-only` сообщит о расхождении, полный запуск скачает только изменившиеся файлы.
 
 У кода Scrawler-open лицензия Apache-2.0, у весов CC BY-NC 4.0. Для двуязычной модели и трассировщика авторы дополнительно указывают режим некоммерческого исследования. [Исходники модели](https://github.com/Levos06/Scrawler-open), [карточка весов](https://huggingface.co/levossadtchi/Scrawler-open), [условия трассировщика](https://github.com/Levos06/Scrawler-open/blob/ed97ff135c8aee81236265cba5a3ec783ee60fab/trace/TRAINING_DATA.md)
 
@@ -119,7 +121,7 @@ model/.venv/bin/python tools/scrawler/generate.py --input generations/2026-12-19
 
 Без явного эталона генератор берёт `references/my_line.npy` и `references/my_line.txt`, если есть оба файла, иначе публичный образец HWR200 из upstream с его расшифровкой; о выборе он сообщает в начале работы. Для пробы личные данные не нужны.
 
-При успешном запуске в `output/` появятся `page1.png`, `page1.svg`, `page1.pdf` и `pages.pdf`. Проверьте `work/layout-report.json`, замечания в финальном выводе и `work/review-sheet.png`, если генератор создал лист проверки. Откройте `page1.png` и сверьте текст, степень и знак равенства. Модель может пропускать буквы и ошибаться в формулах. Порядок проверки и перерисовки фрагментов описан в [руководстве по генерации](tools/scrawler/README.md).
+При успешном запуске в `output/` появятся `page1.png`, `page1.svg`, `page1.pdf` и `pages.pdf`. Если команда завершилась ошибкой, её причина — в последней строке `ERROR: …`; `work/layout-report.json` пишется только при успешном экспорте. Проверьте `work/layout-report.json`, замечания в финальном выводе и `work/review-sheet.png`, если генератор создал лист проверки. Откройте `page1.png` и сверьте текст, степень и знак равенства. Модель может пропускать буквы и ошибаться в формулах. Порядок проверки и перерисовки фрагментов описан в [руководстве по генерации](tools/scrawler/README.md).
 
 Для очередной задачи создавайте отдельный `generations/<задача>/work/`, храните исходники в UTF-8, по одному TXT на страницу, и указывайте путь к папке `work/` или список файлов. Если передаёте `work/`, держите текст расшифровки эталона за пределами этой папки. При повторном экспорте сохраните прежний `output/` в другом месте: при старте этот каталог должен отсутствовать.
 
@@ -144,19 +146,17 @@ cd ..
 
 Для PDF с текстовым слоем достаточно основной установки. Для сканов можно установить Tesseract и языковые данные `rus` и `eng`. Проверьте `tesseract --version` и `tesseract --list-langs` в новом окне терминала. Без Tesseract можно вручную расшифровать страницы по локальным вырезкам из PDF. [Установка Tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html)
 
-Создайте `generations/`, если пропустили пробный запуск, и передайте путь к исходному файлу.
+Передайте путь к исходному файлу: папка `generations/` и папка задачи создаются сами.
 
 ```sh
-mkdir -p generations
-uv run --no-project --python 3.12 --with pymupdf --with pillow python tools/scrawler/pdf_pipeline.py --input '/путь/к/исходнику.pdf' --prepare-only
+uv run --no-project --python 3.12 --with pymupdf==2.3 --with pillow==13.0.0 python tools/scrawler/pdf_pipeline.py --input '/путь/к/исходнику.pdf' --prepare-only
 ```
 
 ```powershell
-New-Item -ItemType Directory -Force ./generations | Out-Null
-uv run --no-project --python 3.12 --with pymupdf --with pillow python tools/scrawler/pdf_pipeline.py --input 'C:/путь/к/исходнику.pdf' --prepare-only
+uv run --no-project --python 3.12 --with pymupdf==2.3 --with pillow==13.0.0 python tools/scrawler/pdf_pipeline.py --input 'C:/путь/к/исходнику.pdf' --prepare-only
 ```
 
-Сценарий выведет путь к папке задачи. Если заданию нужна сверка, код выхода `3` означает, что нужно заполнить `work/pdf-review.json` по исходнику и вырезкам в `work/`, затем повторить запуск с `--resume <папка-задачи> --prepare-only`. При успешном завершении с `--prepare-only` проверьте TXT и отчёт компоновки в `work/`. После проверки уберите `--prepare-only`, чтобы экспортировать листы в `output/`. Свои эталоны передаются через `--reference` и `--reference-text`. Параметры те же, что у генератора страниц: `--pages`, `--min-size-factor`, `--ocr`, `--ocr-lang`, `--review-file`, `--seed`, `--margin-mm`, `--check-seeds`. Подробности параметров, формул и рисунков приведены в [руководстве по пайплайну](tools/scrawler/README.md).
+Сценарий выведет путь к папке задачи. Если заданию нужна сверка, код выхода `3` означает, что нужно заполнить `work/pdf-review.json` по исходнику и вырезкам в `work/`, затем повторить запуск с `--resume <папка-задачи> --prepare-only`. При успешном завершении с `--prepare-only` проверьте TXT и отчёт компоновки в `work/`. После проверки уберите `--prepare-only`, чтобы экспортировать листы в `output/`. Свои эталоны передаются через `--reference` и `--reference-text`. Общие с генератором: `--seed`, `--margin-mm`, `--check-seeds`, `--reference`, `--reference-text`. Только у PDF-сценария: `--pages`, `--min-size-factor`, `--ocr`, `--ocr-lang`, `--review-file`, `--prepare-only`. Все параметры, формат сверки и коды выхода описаны в [разделе о PDF руководства](tools/scrawler/README.md#9-pdf--рукопись-pdf_pipelinepy).
 
 ## 6. Сгенерируйте отдельную строку
 
@@ -180,6 +180,7 @@ New-Item -ItemType Directory -Force ./generations | Out-Null
 | `node` или `uv` не найдены | Закройте терминал, откройте новое окно и проверьте команды из шага 1. |
 | Не найден интерпретатор `model/.venv` | Запустите установщик из шага 2. |
 | В ошибке указан путь `ckpt_…` | Запустите установщик из шага 2: он докачет недостающие веса. |
+| `Scrawler-open weights are recorded at revision …` | Запустите установщик без `--check-only`: он приведёт веса к закреплённой ревизии. |
 | MathJax отсутствует | Запустите установщик либо выполните `npm --prefix ./model/tools/mathjax ci` из корня. |
 | `CUDA available False` на машине с NVIDIA | Проверьте драйвер, `nvidia-smi` и сборку PyTorch. Для расчёта на CPU задайте `SCRAWLER_DEVICE=cpu`. |
 | На Mac генерация оборвалась с `Handwriting generation failed` и отрицательным кодом | Ускоритель Metal остановил процесс штрихов. Генератор один раз повторяет штрихи на CPU сам; чтобы всегда считать на CPU, задайте `SCRAWLER_DEVICE=cpu`. |

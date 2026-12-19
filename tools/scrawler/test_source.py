@@ -3,11 +3,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from pdf_markup import Section, markup
-from source import Figure, _parse_marked, parse_file
+from source import Figure, _parse_marked, break_math, parse_file, parse_row
 
 
 PAGE = "// @page id=01 format=A4\n"
 SETUP = "// @block id=B01 role=setup task=28.25.1\n28.25.1\nУсловие.\n// @endblock\n"
+LEFT = "a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7 + a_8 + a_9 + a_10 + a_11"
+RIGHT = "b_1 + b_2 + b_3"
+LONG = LEFT + " {} " + RIGHT  # longer than 68 characters: the row is cut before a top-level "="
 
 
 class MarkedSourceTests(unittest.TestCase):
@@ -91,10 +94,36 @@ class MarkedSourceTests(unittest.TestCase):
             self.parse(PAGE + SETUP.replace("Условие.", '// @line"Условие."'))
 
     def test_line_directive_requires_one_nonempty_unicode_line(self):
-        for body in ('"text\\u2028"', '"text\\r"', '"\\uD800"', '""', 'true'):
+        for body in ('"text\\u2028"', '"text\\r"', '"\\uD800"', '""', 'true', '"a\\u000bb"', '"a\\u001eb"', '"\\t"'):
             with self.subTest(body=body):
                 with self.assertRaisesRegex(ValueError, "pages.txt:4:.*containing one line"):
                     self.parse(PAGE + SETUP.replace("Условие.", "// @line " + body))
+
+    def test_line_directive_rejects_control_characters_and_reads_a_tab_as_a_space(self):
+        for body in ('"\\u0007"', '"текст\\u001f"', '"\\u0000"', '"\\u0001"'):
+            with self.subTest(body=body):
+                with self.assertRaisesRegex(ValueError, "pages.txt:4:.*without control characters"):
+                    self.parse(PAGE + SETUP.replace("Условие.", "// @line " + body))
+        blocks = self.parse(PAGE + SETUP.replace("Условие.", '// @line "Условие\\tзадачи."'))[0]
+        self.assertEqual([(part.kind, part.text) for part in blocks[0].rows[1].parts], [("text", "Условие задачи.")])
+
+    def test_compound_relations_are_not_split_before_their_equals(self):
+        """MathJax prints <=, >=, :=, != and == as one sign: a line is not cut between its two characters."""
+        for relation in ("<=", ">=", ":=", "!=", "==", "<==", "\\not="):
+            with self.subTest(relation=relation):
+                self.assertEqual(break_math(LONG.format(relation), "equals"), (LONG.format(relation),))
+        self.assertEqual(break_math("x = a <= b", "equals"), ("x", "= a <= b"))
+        self.assertEqual(break_math("n! = n", "equals"), ("n!", "= n"))  # a factorial, then a relation of its own
+        self.assertEqual(break_math("a <= {b = c}", "equals"), ("a <= {b = c}",))  # depth is checked before the sign
+
+    def test_long_formulas_are_cut_before_ordinary_equals_only(self):
+        whole = parse_row("$" + LONG.format("<=") + "$")[0]
+        self.assertEqual((whole.kind, whole.text, whole.continuation), ("math", LONG.format("<="), ()))
+        cut = parse_row("$" + LONG.format("=") + "$")[0]
+        self.assertEqual(cut.continuation, (LEFT, "= " + RIGHT))  # as before: the "=" opens the next line
+        tail = "= c_1 + c_2 + c_3 + c_4 + c_5 + c_6 + c_7"
+        chain = parse_row("$" + LONG.format("<=") + " " + tail + "$")[0]
+        self.assertEqual(chain.continuation, (LONG.format("<="), tail))
 
     def test_legacy_page_break_cannot_be_mixed_into_a_marked_block(self):
         with self.assertRaisesRegex(ValueError, "pages.txt:4:.*legacy markers"):

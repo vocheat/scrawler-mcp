@@ -2,11 +2,14 @@
 
     python tools/scrawler/generate.py --input <work folder | file ...> [--seed 42]
         [--margin-mm 6] [--check-seeds 0] [--check-only] [--reference PATH] [--reference-text PATH]
+        [--size-factor F --density D] [--server-pid PID]
 
 The handwriting model in model/.venv writes the strokes, then layout and export run under uv.
 The input is one folder named work, or source files that all lie in one such folder; the pages
 go to the output folder next to it. Only the standard library is imported here, so any
-Python 3.12 can start this file.
+Python 3.12 can start this file. --size-factor and --density keep the scale of an earlier
+report instead of choosing it anew. --server-pid names the MCP server that started this
+process: the handwriting process exits together with it (POSIX).
 """
 
 import argparse
@@ -138,16 +141,22 @@ def decimal(value):
     return repr(float(value)).removesuffix(".0")
 
 
-def ink_command(python, sources, sample, transcription):
-    """The handwriting stage. The worker exits together with this process."""
+def ink_command(python, sources, sample, transcription, server_pid=None):
+    """The handwriting stage. The worker exits together with this process and, when named, the server."""
     return [python, str(TOOLS / "ink_worker.py"), "--launcher-pid", str(os.getpid()),
+            *(["--server-pid", str(server_pid)] if server_pid is not None else []),
             *map(str, sources), "--ref", str(sample), "--ref-text", str(transcription)]
 
 
-def export_command(uv, sources, seed, margin, check_seeds, check_only):
-    """The layout and export stage under uv. --check-only writes only work/layout-check.json."""
+def export_command(uv, sources, seed, margin, check_seeds, check_only, scale=None):
+    """The layout and export stage under uv. --check-only writes only work/layout-check.json.
+
+    scale, the size factor and density of an earlier report, keeps that layout scale.
+    """
     command = [uv, *runtime.EXPORT, str(TOOLS / "export.py"), *map(str, sources),
                "--seed", str(seed), "--margin-mm", decimal(margin), "--check-seeds", str(check_seeds)]
+    if scale is not None:
+        command += ["--size-factor", decimal(scale[0]), "--density", decimal(scale[1])]
     if check_only:
         command.append("--check-only")
     return command
@@ -184,9 +193,18 @@ def parse_arguments(argv):
     cli.add_argument("--reference", metavar="PATH",
                      help="NPY handwriting sample; default references/my_line.npy, else the public HWR200 sample")
     cli.add_argument("--reference-text", metavar="PATH", help="UTF-8 transcription of the sample")
+    cli.add_argument("--size-factor", type=float,
+                     help="keep this size factor of an earlier report; needs --density")
+    cli.add_argument("--density", type=float, help="keep this density of an earlier report; needs --size-factor")
+    cli.add_argument("--server-pid", type=int,
+                     help="PID of the MCP server that started this process (POSIX: the handwriting exits with it)")
     args = cli.parse_args(argv)
     if not 5 <= args.margin_mm <= 15:
         raise ValueError("--margin-mm must be between 5 and 15.")
+    if (args.size_factor is None) != (args.density is None):
+        raise ValueError("Pass --size-factor and --density together.")
+    if args.server_pid is not None and args.server_pid < 1:
+        raise ValueError("--server-pid must be a process ID.")
     return args
 
 
@@ -201,7 +219,8 @@ def main(argv=None) -> int:
         python, uv = model_python(), uv_path()
         sample, transcription, temporary = select_reference(args.reference, args.reference_text)
         environment = child_environment()
-        ink = ink_command(python, sources, sample, transcription)
+        scale = None if args.size_factor is None else (args.size_factor, args.density)
+        ink = ink_command(python, sources, sample, transcription, args.server_pid)
         try:
             stage(ink, environment, "Handwriting generation failed")
         except StageFailure as error:
@@ -211,7 +230,7 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             environment["SCRAWLER_DEVICE"] = "cpu"
             stage(ink, environment, "Handwriting generation failed")
-        stage(export_command(uv, sources, args.seed, args.margin_mm, args.check_seeds, args.check_only),
+        stage(export_command(uv, sources, args.seed, args.margin_mm, args.check_seeds, args.check_only, scale),
               environment, "Layout or export failed")
         return 0
     except StageFailure as error:

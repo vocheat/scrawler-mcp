@@ -9,15 +9,29 @@ from threading import Thread
 import time
 
 
-def stop_with_launcher(pid):
+def process_alive(pid):
+    """Whether a process with this PID still exists, as os.kill(pid, 0) tells on POSIX."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # the process exists but belongs to another user
+        pass
+    return True
+
+
+def stop_with_launcher(pid, server=None):
     if sys.platform != "win32":
         # Linux and macOS have no process handle: the launcher is the direct
-        # parent, and an orphan gets another one.
+        # parent, and an orphan gets another one. The MCP server that started
+        # the chain is watched as well: it is not the parent of this process.
         if os.getppid() != pid:
             raise SystemExit("The handwriting launcher has already exited.")
+        if server is not None and not process_alive(server):
+            raise SystemExit("The MCP server has already exited.")
 
         def wait_for_launcher():
-            while os.getppid() == pid:
+            while os.getppid() == pid and (server is None or process_alive(server)):
                 time.sleep(0.5)
             # The cache is written by atomic replacement. An orphaned worker
             # can exit immediately.
@@ -73,8 +87,9 @@ def disable_mkldnn_if_requested():
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--launcher-pid", type=int, required=True)
+    parser.add_argument("--server-pid", type=int, help="PID of the MCP server; watched on POSIX only")
     args, ink_args = parser.parse_known_args()
-    stop_with_launcher(args.launcher_pid)
+    stop_with_launcher(args.launcher_pid, args.server_pid)
     disable_mkldnn_if_requested()
     sys.argv[1:] = ink_args
 

@@ -99,9 +99,10 @@ class Guard:
             self.unscored.add(cls)
         if not force and margin is not None and margin < need:
             index = None  # ask for the model's retries before settling for a doubtful letter
-        if force and (index is None or margin < PICK_MARGIN):
+        if force and (index is None or (margin is not None and margin < PICK_MARGIN)):
             # Nothing recognised so far: draw more before the best of the rejected shapes is used.
             # The caller reads the chosen variant from the list it passed, so it is extended in place.
+            # An unscored class (margin is None, index set) is drawn as it is: more variants would not be judged.
             variants += self.writer._variants([cls] * EXTRA, self.rng, 2)
             index, margin = score(self.picker, variants, cls, relative_height, force)
         if index is None:

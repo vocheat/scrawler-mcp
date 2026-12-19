@@ -26,6 +26,8 @@ ATTR = re.compile(r"([A-Za-z_]+)=([^=]+)")
 TAG = re.compile(r"\([0-9]+\)")
 MARKUP_HINT = re.compile(r"\s*//\s*@")
 SURROGATE = re.compile(r"[\uD800-\uDFFF]")
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f]")  # a tab is read as a space; the rest would fail at the handwriting stage
+RELATION_END = re.compile(r"(?:[<>:!=]|\\not\s*)\Z")  # what stands before the "=" of <=, :=, !=, == and \not=
 ROLES = {"setup", "calculation", "generalization", "continuation", "figure"}
 
 
@@ -81,7 +83,9 @@ def break_math(tex, kind):
             if tex[start:token.start()].strip():
                 output.append(tex[start:token.start()].strip())
             start = token.end()
-        elif value == "=" and depth == 0 and kind == "equals" and token.start() > start:
+        elif (value == "=" and depth == 0 and kind == "equals" and token.start() > start
+              and not RELATION_END.search(tex[:token.start()]) and not tex.startswith("=", token.end())):
+            # MathJax prints <=, >=, :=, != and == as one relation: it is not split before its "=".
             output.append(tex[start:token.start()].strip())
             start = token.start()
     if tex[start:].strip():
@@ -256,9 +260,12 @@ def _parse_marked(text, path):
                         line = json.loads(rest)
                     except json.JSONDecodeError as exc:
                         raise ValueError(f"invalid @line JSON: {exc.msg}") from exc
+                    line = line.replace("\t", " ") if isinstance(line, str) else line
                     if (not isinstance(line, str) or not line.strip()
                             or line.splitlines() != [line] or SURROGATE.search(line)):
                         raise ValueError("@line needs a non-empty JSON string containing one line")
+                    if CONTROL.search(line):
+                        raise ValueError("@line needs a JSON string without control characters")
                     line = line.strip()
                     encoded_line = True
                 elif command == "@page":

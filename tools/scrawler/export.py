@@ -13,7 +13,7 @@ import pymupdf as fitz
 from PIL import Image, ImageDraw, ImageFont
 
 from layout import FitError, PAGE_H, PAGE_W, PT_PER_MM, layout
-from source import parse_sources, resolve_sources
+from source import parse_sources, requests, resolve_sources
 
 
 def svg(page):
@@ -52,15 +52,20 @@ def draw(pages, stage):
 
 
 def verify_exports(stage, placed):
+    # Plain ValueError: a fault of the export is reported, never switched off by python -O.
     for n, page in enumerate(placed, 1):
         with fitz.open(stage / f"page{n}.pdf") as pdf:
-            assert len(pdf) == 1 and not pdf[0].get_fonts() and not pdf[0].get_images()
+            if len(pdf) != 1 or pdf[0].get_fonts() or pdf[0].get_images():
+                raise ValueError(f"page{n}.pdf must hold one page of strokes, without fonts or images.")
         with Image.open(stage / f"page{n}.png") as image:
-            assert image.size == (2480, 3508) and all(abs(v - 300) < .01 for v in image.info["dpi"])
+            dpi = image.info.get("dpi", (0, 0))
+            if image.size != (2480, 3508) or not all(abs(v - 300) < .01 for v in dpi):
+                raise ValueError(f"page{n}.png must be 2480 x 3508 pixels at 300 dpi.")
             # Every pixel fully inside a reserved figure area must be white.
             rgb = image.convert("RGB")
             for x0, y0, x1, y1 in page.diagrams:
-                assert x0 <= x1 and y0 <= y1
+                if x0 > x1 or y0 > y1:
+                    raise ValueError(f"Figure area on page {n} is inverted.")
                 box = (
                     math.ceil(x0 * image.width / PAGE_W),
                     math.ceil(y0 * image.height / PAGE_H),
@@ -70,27 +75,77 @@ def verify_exports(stage, placed):
                 if box[2] <= box[0] or box[3] <= box[1]:
                     continue
                 crop = rgb.crop(box)
-                assert crop.getextrema() == ((255, 255), (255, 255), (255, 255)), (
-                    f"Figure area on page {n} is not blank"
-                )
+                if crop.getextrema() != ((255, 255), (255, 255), (255, 255)):
+                    raise ValueError(f"Figure area on page {n} is not blank")
     with fitz.open(stage / "pages.pdf") as pdf:
-        assert len(pdf) == len(placed)
+        if len(pdf) != len(placed):
+            raise ValueError(f"pages.pdf must hold the {len(placed)} exported pages.")
         for page in pdf:
-            assert abs(page.rect.width / PT_PER_MM - PAGE_W) < .02
-            assert abs(page.rect.height / PT_PER_MM - PAGE_H) < .02
+            if (abs(page.rect.width / PT_PER_MM - PAGE_W) >= .02
+                    or abs(page.rect.height / PT_PER_MM - PAGE_H) >= .02):
+                raise ValueError("pages.pdf must consist of A4 pages.")
 
 
 REVIEW_ZOOM = 2  # magnification of the crops on the review sheet
 REVIEW_ALWAYS = ("Log", "log")  # fragments with these are on the sheet even when nothing was reported
 REVIEW_WIDTH, REVIEW_HEIGHT = 2400, 6000  # size of one review sheet in pixels
+REVIEW_FONT_SIZE = 26
+# System fonts with Cyrillic glyphs for the labels, most preferred first. Pillow also looks up a
+# bare file name in the font folders of Windows and macOS and through fontconfig on Linux.
+REVIEW_FONTS = (
+    "arial.ttf", "segoeui.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf", "/Library/Fonts/Arial.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf",
+)
+CYRILLIC = "Пра"  # letters a candidate font must draw itself, and not as the box of a missing glyph
 
 
-def quality(placed):
+def draws_cyrillic(font):
+    """Whether the font has glyphs of its own for a few Cyrillic letters."""
+
+    def raster(letter):
+        image = Image.new("L", (96, 48), 0)
+        ImageDraw.Draw(image).text((4, 4), letter, fill=255, font=font)
+        return image.tobytes()
+
+    missing = raster("\uffff")  # no font has this code point: it comes out as .notdef
+    letters = [raster(letter) for letter in CYRILLIC]
+    return all(ink != missing and any(ink) for ink in letters)
+
+
+def find_review_font():
+    """The first system font that draws Cyrillic letters, or None when there is no such font."""
+    for name in REVIEW_FONTS:
+        try:
+            font = ImageFont.truetype(name, REVIEW_FONT_SIZE)
+        except OSError:
+            continue
+        if draws_cyrillic(font):
+            return font
+    return None
+
+
+def review_font():
+    """The font of the labels on the review sheet.
+
+    The default font of Pillow has no Cyrillic: every Russian letter of a label would come
+    out as the empty box of a missing glyph. A system font with Cyrillic is used when there is one.
+    """
+    return find_review_font() or ImageFont.load_default(size=REVIEW_FONT_SIZE)
+
+
+def quality(placed, unchecked=()):
     """What the handwriting stage reported about the fragments used on the pages.
 
     A formula carries "risk" when a symbol was doubtful, forced or written with a fallback stroke,
     or when two symbols still touch. A text line carries "misread" when the recogniser read it
-    differently from its text, markup and look-alike letters aside.
+    differently from its text, markup and look-alike letters aside. "unchecked_symbols" are the
+    symbols the classifier does not check at all, as the strokes cache lists them.
     """
     flagged = []
     for n, page in enumerate(placed, 1):
@@ -100,21 +155,42 @@ def quality(placed):
             if item.get("misread"):
                 notes["misread"] = item.get("guess", "")
             if notes:
-                flagged.append({"page": n, "box_mm": [round(v, 1) for v in piece.box], "text": piece.ink.text, "notes": notes})
+                flagged.append({"page": n, "kind": piece.ink.kind, "variant": piece.ink.variant,
+                                "box_mm": [round(v, 1) for v in piece.box], "text": piece.ink.text, "notes": notes})
     summary = {}
     for entry in flagged:
         for kind in entry["notes"]:
             summary[kind] = summary.get(kind, 0) + 1
-    return {"flagged": flagged, "summary": summary}
+    return {"flagged": flagged, "summary": summary, "unchecked_symbols": list(unchecked)}
+
+
+def check_cache(cache, pages):
+    """Refuse a strokes cache that lacks a fragment of the sources, naming it rather than failing later.
+
+    layout() would stop with a bare KeyError on the first fragment that has no strokes.
+    """
+    missing = [f"{kind} {text!r}" for kind, text in dict.fromkeys(requests(pages))
+               if not cache.get(kind, {}).get(text)]
+    if missing:
+        more = f" and {len(missing) - 1} other fragments" if len(missing) > 1 else ""
+        raise ValueError(f"ink-cache.json has no strokes for {missing[0]}{more}. Run generate.py for these "
+                         "sources first: it draws the fragments the cache lacks.")
+
+
+def write_report(path, report):
+    """The report replaces an earlier one whole: a stopped run leaves no half-written file."""
+    pending = path.with_name(f".{path.name}.pending")
+    pending.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    pending.replace(path)
 
 
 def review_sheets(stage, placed, target):
     """Enlarged crops of every flagged fragment and of the operators named in REVIEW_ALWAYS.
 
     One image lets a reader check the doubtful places of all pages without paging through them.
-    The sheets are written next to the report in the work folder. -> the file names written.
+    The sheets are written to target. -> the file names written.
     """
-    font = ImageFont.load_default(size=26)
+    font = review_font()
     rows, pages = [], {}
     for n, page in enumerate(placed, 1):
         for piece in page.ink:
@@ -182,7 +258,9 @@ def main():
     if not args.check_only and output.exists():
         raise FileExistsError(f"{output} already exists. Move it into work to preserve it before exporting again.")
     pages = parse_sources(sources)
-    cache = json.loads((work / "ink-cache.json").read_text(encoding="utf-8"))["items"]
+    document = json.loads((work / "ink-cache.json").read_text(encoding="utf-8"))
+    cache = document["items"]
+    check_cache(cache, pages)
     options = {"size_factor": args.size_factor, "density": args.density}
     placed, scale = layout(pages, cache, args.seed, args.margin_mm, **options)
     checked = [args.seed]
@@ -204,7 +282,7 @@ def main():
             for n, page in enumerate(placed, 1) for x in page.ink
             if x.ink.item.get("misread", x.ink.item.get("cer"))
         ],
-        "quality": quality(placed),
+        "quality": quality(placed, document.get("unchecked") or []),
         "pages": [
             {
                 "diagrams_mm": page.diagrams,
@@ -223,28 +301,41 @@ def main():
             for blocks, page in zip(pages, placed)
         ],
     }
-    report_name = "layout-check.json" if args.check_only else "layout-report.json"
-    (work / report_name).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    sheets = []
-    if not args.check_only:
-        stage = work / f"render-{args.seed}"
-        stage.mkdir(exist_ok=True)
-        draw(placed, stage)
-        verify_exports(stage, placed)
-        sheets = review_sheets(stage, placed, work)
-        files = ["pages.pdf", *(f"page{n}.{ext}" for n in range(1, len(placed) + 1) for ext in ("png", "pdf", "svg"))]
-        # Publish one complete directory. An interrupted copy leaves the
-        # previous output untouched and a retry is still possible.
-        with TemporaryDirectory(prefix=".publish-", dir=work) as temporary:
-            ready = Path(temporary)
-            for file in files:
-                shutil.copy2(stage / file, ready / file)
-            ready.rename(output)
     flagged = report["quality"]["flagged"]
-    where = f" work/{sheets[0]}" if sheets else ""
-    print(f"{len(placed)} A4 pages. Geometry checked for seeds {checked}. "
-          f"Text lines read differently: {len(report['recognition_warnings'])}. "
-          f"Fragments to look at{where}: {len(flagged)} {report['quality']['summary']}")
+
+    def announce(sheets):
+        where = f" work/{sheets[0]}" if sheets else ""
+        print(f"{len(placed)} A4 pages. Geometry checked for seeds {checked}. "
+              f"Text lines read differently: {len(report['recognition_warnings'])}. "
+              f"Fragments to look at{where}: {len(flagged)} {report['quality']['summary']}")
+
+    if args.check_only:
+        write_report(work / "layout-check.json", report)
+        announce([])
+        return
+    stage = work / f"render-{args.seed}"
+    stage.mkdir(exist_ok=True)
+    draw(placed, stage)
+    verify_exports(stage, placed)
+    files = ["pages.pdf", *(f"page{n}.{ext}" for n in range(1, len(placed) + 1) for ext in ("png", "pdf", "svg"))]
+    # Publish one complete directory. An interrupted copy leaves the
+    # previous output untouched and a retry is still possible. The report and the
+    # review sheets describe the published pages only: they replace the earlier
+    # ones once output/ is there, so that a failed export keeps them as they were.
+    with TemporaryDirectory(prefix=".publish-", dir=work) as temporary:
+        ready = Path(temporary)
+        (ready / "output").mkdir()
+        (ready / "sheets").mkdir()
+        sheets = review_sheets(stage, placed, ready / "sheets")
+        for file in files:
+            shutil.copy2(stage / file, ready / "output" / file)
+        (ready / "output").rename(output)
+        write_report(work / "layout-report.json", report)
+        for old in work.glob("review-sheet*.png"):
+            old.unlink()
+        for name in sheets:
+            (ready / "sheets" / name).replace(work / name)
+    announce(sheets)
 
 
 if __name__ == "__main__":

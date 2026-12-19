@@ -3,8 +3,8 @@
     uv run --no-project --python 3.12 tools/scrawler/install.py [--torch-backend auto|cpu] [--check-only] [--json]
 
 Git, Node.js LTS with npm and uv must be on PATH; Python 3.12 comes from uv. The pinned
-Scrawler-open checkout, two Python 3.12 environments, the weights, MathJax and the MCP server
-dependencies are installed and verified, or only verified with --check-only. --json writes one
+Scrawler-open checkout, two Python 3.12 environments, the weights of a pinned revision, MathJax and the MCP
+server dependencies are installed and verified, or only verified with --check-only. --json writes one
 JSON result to stdout while all progress goes to stderr. See INSTALL.md for the model and
 weight terms. Only the standard library is imported, so the Python 3.12 supplied by uv can
 start this file.
@@ -28,6 +28,9 @@ import runtime  # noqa: E402
 MODEL_URL = "https://github.com/Levos06/Scrawler-open.git"
 MODEL_COMMIT = "ed97ff135c8aee81236265cba5a3ec783ee60fab"
 WEIGHTS_URL = "https://huggingface.co/levossadtchi/Scrawler-open"
+# A commit hash of the weights, the state the pipeline is verified with. The Hub compares every file with it, so
+# only what differs from an earlier state is transferred when this value changes.
+WEIGHTS_REVISION = "877ff5905a1d6fe4e2097d78c97046040ee15eae"
 PROGRAMS = ("git", "node", "npm", "uv")  # looked up in this order
 RECORDED = ("uv", "node")  # started at run time without the shell PATH, so their location is kept
 XET = "HF_HUB_DISABLE_XET"
@@ -38,18 +41,8 @@ MODEL_MODULES = "import torch, numpy, PIL, huggingface_hub"
 TORCH_BUILD = MODEL_MODULES + ("; import json; print(json.dumps(dict(torch_version=torch.__version__, "
                                "cuda_available=torch.cuda.is_available(), cuda_build=torch.version.cuda, "
                                "mps_available=torch.backends.mps.is_available())))")
-CHECK_WEIGHTS = """
-from pathlib import Path
-import runpy
-import sys
-
-downloader = Path(sys.argv[1])
-manifest = runpy.run_path(str(downloader))
-for name in manifest['WRITER'] + manifest['SITE']:
-    path = downloader.parent / name
-    if not path.is_file() or path.stat().st_size == 0:
-        print(path)
-"""
+CHECK_WEIGHTS_SCRIPT = Path(__file__).resolve().with_name("check_weights.py")
+FETCH_WEIGHTS_SCRIPT = Path(__file__).resolve().with_name("fetch_weights.py")
 CHECK_MATHJAX = "require(process.argv[1]);"
 CHECK_MCP = "from mcp.server.fastmcp import FastMCP; from PIL import Image"
 CHECK_EXPORT = "import pymupdf, PIL"
@@ -121,10 +114,18 @@ def find_programs(record: Path) -> tuple[dict[str, Path], list[tuple[str, Path]]
     return programs, gone
 
 
-def write_record(record: Path, model_commit: str, tools: dict[str, Path]) -> None:
-    """Remember the programs started at run time: {name: absolute path} of uv and node."""
-    document = {"model_commit": model_commit, "tools": {name: str(path) for name, path in tools.items()}}
+def write_record(record: Path, model_commit: str, weights_revision: str, tools: dict[str, Path]) -> None:
+    """Remember what was installed: the Scrawler-open commit, the weights revision and {name: absolute path} of
+    uv and node."""
+    document = {"model_commit": model_commit, "weights_revision": weights_revision,
+                "tools": {name: str(path) for name, path in tools.items()}}
     record.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+
+def recorded_weights_revision(record: Path) -> str | None:
+    """The revision of the weights as an earlier run recorded it; None without a record, as before it was kept."""
+    revision = runtime.read_record(record).get("weights_revision")
+    return revision if isinstance(revision, str) and revision else None
 
 
 def remove_staging(staging: Path, project: Path) -> bool:
@@ -195,8 +196,13 @@ def parse_missing_weights(text: str) -> list[str]:
 def missing_weights(model_python: Path, downloader: Path, failure: str) -> list[str]:
     """Paths of the required weight files that are missing or empty."""
     # -X utf8 keeps the printed paths readable on any platform code page.
-    command = [model_python, "-I", "-B", "-X", "utf8", "-c", CHECK_WEIGHTS, downloader]
+    command = [model_python, "-I", "-B", "-X", "utf8", CHECK_WEIGHTS_SCRIPT, downloader]
     return parse_missing_weights(output(command, failure))
+
+
+def weights_download(model_python: Path, downloader: Path) -> list:
+    """The command that brings the weights in the folder of the downloader to the pinned revision."""
+    return [model_python, "-I", "-B", "-X", "utf8", FETCH_WEIGHTS_SCRIPT, downloader, WEIGHTS_REVISION]
 
 
 def download_environment(environ: dict) -> dict | None:
@@ -227,11 +233,14 @@ def batch_fallback(command: list, node: Path) -> list | None:
     return [str(node), str(script), *map(os.fspath, command[1:])] if script.is_file() else None
 
 
-def result_document(build: dict, tools: dict[str, Path], mcp_python: Path, server: Path) -> dict:
-    """The JSON result: what is installed and how the MCP server is started."""
+def result_document(build: dict, tools: dict[str, Path], mcp_python: Path, server: Path,
+                    weights_revision: str | None) -> dict:
+    """The JSON result: what is installed and how the MCP server is started. The weights revision is None when
+    a check found weights whose revision no run has recorded yet."""
     return {
         "status": "ready",
         "model_commit": MODEL_COMMIT,
+        "weights_revision": weights_revision,
         "weights_terms": WEIGHTS_URL,
         "torch_version": build["torch_version"],
         "cuda_available": build["cuda_available"],
@@ -243,12 +252,16 @@ def result_document(build: dict, tools: dict[str, Path], mcp_python: Path, serve
 
 
 def summary(result: dict) -> str:
-    """The same result for a person: the PyTorch build, the weight terms and the command to register."""
+    """The same result for a person: the PyTorch build, the weight terms, the weights revision and the command."""
     mcp = result["mcp"]
+    revision = result["weights_revision"]
+    weights = (f"Scrawler-open weights: revision {revision}." if revision else
+               f"Scrawler-open weights: revision not recorded. Run install.py to fetch revision {WEIGHTS_REVISION}.")
     return "\n".join([
         f"Scrawler is ready. PyTorch {result['torch_version']}, CUDA available {result['cuda_available']}, "
         f"MPS available {result['mps_available']}.",
         f"Scrawler-open weight terms: {result['weights_terms']}",
+        weights,
         "Register a local stdio MCP server in your MCP client using this command:",
         f'"{mcp["command"]}" "{mcp["args"][0]}"',
     ])
@@ -292,12 +305,18 @@ def install(args: argparse.Namespace) -> dict:
                            f"move '{model_venv}' aside and rerun with --torch-backend cpu.")
 
     downloader = model / "download_weights.py"
+    revision = recorded_weights_revision(record)
     missing = missing_weights(model_python, downloader, "Could not check Scrawler-open weight files")
-    if missing and not args.check_only:
-        say(f"Downloading noncommercial Scrawler-open weights. Terms: {WEIGHTS_URL}")
-        step([model_python, "-B", "-X", "utf8", downloader, "--site"],
-             "Could not download Scrawler-open weights", env=download_environment(os.environ))
+    if args.check_only and revision not in (None, WEIGHTS_REVISION):
+        raise InstallError(f"Scrawler-open weights are recorded at revision {revision}. Expected {WEIGHTS_REVISION}. "
+                           "Run install.py to download them.")
+    # Weights without a recorded revision are brought to the pinned one once; a file already at it is kept.
+    if not args.check_only and (missing or revision != WEIGHTS_REVISION):
+        say(f"Downloading noncommercial Scrawler-open weights at revision {WEIGHTS_REVISION}. Terms: {WEIGHTS_URL}")
+        step(weights_download(model_python, downloader), "Could not download Scrawler-open weights",
+             env=download_environment(os.environ))
         missing = missing_weights(model_python, downloader, "Could not check downloaded Scrawler-open weight files")
+        revision = WEIGHTS_REVISION
     if missing:
         raise InstallError(f"Required weight files are missing or empty: {', '.join(missing)}. "
                            "Run install.py to download them.")
@@ -323,8 +342,8 @@ def install(args: argparse.Namespace) -> dict:
 
     tools = {name: programs[name] for name in RECORDED}
     if not args.check_only:
-        write_record(record, MODEL_COMMIT, tools)
-    return result_document(build, tools, mcp_python, server)
+        write_record(record, MODEL_COMMIT, WEIGHTS_REVISION, tools)
+    return result_document(build, tools, mcp_python, server, revision)
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:

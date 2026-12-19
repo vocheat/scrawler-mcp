@@ -198,6 +198,31 @@ class GenerationTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(calls[1][0][-3], argument)  # invariant, without a trailing .0
 
+    def test_size_factor_and_density_keep_the_scale_and_come_together(self):
+        for option in (["--size-factor", "0.97"], ["--density", "0.88"]):
+            code, stderr, calls = self.generate("--input", str(self.work), *option, *self.pair)
+            self.assertEqual((code, calls), (1, []))
+            self.assertEqual(stderr, "ERROR: Pass --size-factor and --density together.\n")
+        code, stderr, calls = self.generate("--input", str(self.work), "--size-factor", "0.97", "--density", "1",
+                                            "--check-only", *self.pair)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(calls[0][0][-4:], ["--ref", str(self.sample), "--ref-text", str(self.transcription)])
+        self.assertEqual(calls[1][0][-5:], ["--size-factor", "0.97", "--density", "1", "--check-only"])
+        code, _, calls = self.generate("--input", str(self.work), "--size-factor", "0.9200", "--density", "0.800",
+                                       *self.pair)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls[1][0][-4:], ["--size-factor", "0.92", "--density", "0.8"])  # invariant, without zeros
+
+    def test_the_server_pid_is_passed_to_the_handwriting_process(self):
+        code, stderr, calls = self.generate("--input", str(self.work), *self.pair, "--server-pid", "123")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(calls[0][0][2:7], ["--launcher-pid", str(os.getpid()), "--server-pid", "123", str(self.work)])
+        self.assertEqual(calls[1][0][-7:], [str(self.work), "--seed", "42", "--margin-mm", "6", "--check-seeds", "0"])
+        for value in ("0", "-1"):
+            code, stderr, calls = self.generate("--input", str(self.work), *self.pair, "--server-pid", value)
+            self.assertEqual((code, calls), (1, []))
+            self.assertEqual(stderr, "ERROR: --server-pid must be a process ID.\n")
+
     def test_stage_commands_and_the_child_environment(self):
         with patch.dict(os.environ, {"SCRAWLER_TEST": "kept"}):
             code, _, calls = self.generate("--input", str(self.second), str(self.first), *self.pair,
@@ -421,6 +446,45 @@ class LauncherMonitorTests(unittest.TestCase):
             self.assertTrue(exited.wait(10), "the monitor did not notice the new parent process")
         self.assertEqual([(thread.name, thread.daemon) for thread in made], [("Scrawler launcher monitor", True)])
         self.assertEqual(parent.call_count, 2)  # one check at the start, one in the thread
+        gone.assert_called_once_with(130)
+
+    def test_a_posix_worker_whose_server_is_gone_exits_at_once(self):
+        with patch.object(sys, "platform", "linux"), patch("os.getppid", return_value=7), \
+                patch("os.kill", side_effect=ProcessLookupError) as probe:  # os.kill on Windows would end the process
+            with self.assertRaises(SystemExit) as stopped:
+                ink_worker.stop_with_launcher(7, server=9)
+        self.assertEqual(str(stopped.exception), "The MCP server has already exited.")
+        probe.assert_called_once_with(9, 0)
+
+    def test_a_posix_worker_watches_the_server_and_exits_130_when_it_is_gone(self):
+        exited, made = threading.Event(), []
+
+        def monitor(*arguments, **options):
+            made.append(threading.Thread(*arguments, **options))
+            return made[-1]
+
+        with patch.object(sys, "platform", "linux"), patch("os.getppid", return_value=7), \
+                patch("os.kill", side_effect=[None, None, PermissionError, ProcessLookupError]) as probe, \
+                patch("os._exit", side_effect=lambda code: exited.set()) as gone, \
+                patch.object(ink_worker, "Thread", monitor), patch.object(ink_worker.time, "sleep"):
+            ink_worker.stop_with_launcher(7, server=9)
+            self.assertTrue(exited.wait(10), "the monitor did not notice that the server was gone")
+        self.assertEqual([(thread.name, thread.daemon) for thread in made], [("Scrawler launcher monitor", True)])
+        self.assertEqual([call.args for call in probe.call_args_list], [(9, 0)] * 4)  # the start, then every 0.5 s
+        gone.assert_called_once_with(130)
+
+    def test_a_posix_worker_ends_with_its_launcher_whatever_the_server_does(self):
+        exited = threading.Event()
+
+        def monitor(*arguments, **options):
+            return threading.Thread(*arguments, **options)
+
+        with patch.object(sys, "platform", "linux"), patch("os.getppid", side_effect=[7, 1]), \
+                patch("os.kill") as probe, patch("os._exit", side_effect=lambda code: exited.set()) as gone, \
+                patch.object(ink_worker, "Thread", monitor), patch.object(ink_worker.time, "sleep"):
+            ink_worker.stop_with_launcher(7, server=9)
+            self.assertTrue(exited.wait(10), "the monitor did not notice that the launcher was gone")
+        self.assertEqual(probe.call_count, 1)  # the server is probed once at the start; the loop stops at the launcher
         gone.assert_called_once_with(130)
 
     @unittest.skipUnless(os.name == "posix", "only POSIX gives an orphan another parent process")

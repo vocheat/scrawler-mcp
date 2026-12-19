@@ -24,6 +24,8 @@ class Ink:
     item: dict
     space: float
     continuation: tuple[str, ...] = ()
+    kind: str = "text"  # "text" or "math"
+    variant: int = 0  # which of the cached strokes of this fragment the page uses
 
     def width(self, scale):
         return self.item["width"] * scale
@@ -107,7 +109,9 @@ class PageLayout:
         self.rows = []
         self.legacy_diagrams = []
         self.figures = {}
+        self.growing = set()  # ids of automatic side figures whose block is still being written
         self.active = None
+        self.below_diagram = False  # a row of the running legacy diagram's block is below it
         self.ink = []
         self.bottom = margin
         self.last_kind = None
@@ -118,7 +122,7 @@ class PageLayout:
 
     @property
     def right(self):
-        if self.active:
+        if self.active and not self.below_diagram:
             return self.active[0] - DIAGRAM_CLEARANCE
         return PAGE_W - self.margin
 
@@ -131,7 +135,7 @@ class PageLayout:
         key = (kind, text)
         count = self.occurrences.get(key, 0)
         self.occurrences[key] = count + 1
-        return Ink(text, candidates[count % len(candidates)], space, continuation)
+        return Ink(text, candidates[count % len(candidates)], space, continuation, kind, count % len(candidates))
 
     def split_ink(self, ink):
         return [
@@ -140,9 +144,11 @@ class PageLayout:
         ]
 
     def pieces(self, parts):
+        # A fragment has to fit the page only: a row that is too wide beside a figure or a
+        # legacy diagram moves below it (see below_figures).
         for part in parts:
             ink = self.ink_for(part.kind, part.text, part.space, part.continuation)
-            width = self.right - self.left - 1.1
+            width = PAGE_W - 2 * self.margin - 1.1
             if ink.width(self.scale * 1.02) <= width:
                 yield ink
             elif part.continuation:
@@ -182,22 +188,25 @@ class PageLayout:
 
     def open_figure(self, figure, top):
         x0, x1 = self.figure_geometry(figure)
+        height = figure.min_height_mm if figure.height_mm is None else figure.height_mm
         if figure.side == "full":
             # A full-width reservation occupies its own band, including when
             # the preceding text ended above the bottom of a side figure.
             top = max(top, max((diagram[3] for diagram in self.diagrams), default=top))
-            height = figure.min_height_mm if figure.height_mm is None else figure.height_mm
             if height <= 0:
                 raise FitError("A full-width figure needs a positive height.")
-        elif figure.height_mm is None:
-            height = figure.min_height_mm
         else:
-            height = figure.height_mm
+            # A side area starts below the earlier areas it would meet, so that two blocks
+            # with figures on one side stack them; areas on opposite sides of the page
+            # may still share a band.
+            top = max((top, *(diagram[3] for diagram in self.diagrams
+                              if min(x1, diagram[2]) > max(x0, diagram[0]))))
         bottom = top + height
         self.check_figure(figure, (x0, top, x1, bottom))
         if figure.side != "full" and figure.height_mm is None:
             # During the anchor block the automatic area follows its last row.
             bottom = PAGE_H - self.margin
+            self.growing.add(figure.id)
         self.figures[figure.id] = (x0, top, x1, bottom)
         if figure.side == "full":
             self.bottom = bottom
@@ -261,6 +270,9 @@ class PageLayout:
             "baseline_mm": round(y, 3),
             "bounds_mm": box,
             "polygons": [piece.polygon for piece in ink],
+            # What each drawn fragment is and which cached strokes it uses, for redraw_fragments.
+            "pieces": [{"kind": piece.ink.kind, "text": piece.ink.text, "variant": piece.ink.variant,
+                        "box_mm": [round(v, 2) for v in piece.box]} for piece in ink],
             "x_height_mm": round(scale * 18 * 0.442, 3),
             "block_density": round(self.block_density, 3),
         })
@@ -272,6 +284,7 @@ class PageLayout:
             x1 = PAGE_W - self.margin
             x0 = x1 - (PAGE_W - 2 * self.margin) * DIAGRAM_SHARE
             self.active = (x0, top, x1, top + block.height)
+            self.below_diagram = False
             self.legacy_diagrams.append(self.active)
             if self.active[3] > PAGE_H - self.margin:
                 raise FitError("Reserved diagram does not fit on this page.")
@@ -343,16 +356,21 @@ class PageLayout:
                 )
                 if placed is None:
                     if not items[0].continuation:
-                        raise FitError(f"Too wide alongside figure: {items[0].text}")
-                    fragments = self.split_ink(items[0])
-                    steps = [0.0]
-                    for fragment, next_fragment in zip(fragments, fragments[1:]):
-                        gap = self.rng.uniform(0.85, 1.25) * 1.45 * next_fragment.space
-                        steps.append(steps[-1] + fragment.width(self.scale) + gap)
-                    extra = steps[-1] + fragments[-1].width(self.scale) - items[0].width(self.scale)
-                    items = fragments + items[1:]
-                    distances = steps + [offset + extra for offset in distances[1:]]
-                    continue
+                        placed = self.below_figures(
+                            items, distances, block_index, row_index, angle, indent, start
+                        )
+                        if placed is None:
+                            raise FitError(f"Too wide alongside figure: {items[0].text}")
+                    else:
+                        fragments = self.split_ink(items[0])
+                        steps = [0.0]
+                        for fragment, next_fragment in zip(fragments, fragments[1:]):
+                            gap = self.rng.uniform(0.85, 1.25) * 1.45 * next_fragment.space
+                            steps.append(steps[-1] + fragment.width(self.scale) + gap)
+                        extra = steps[-1] + fragments[-1].width(self.scale) - items[0].width(self.scale)
+                        items = fragments + items[1:]
+                        distances = steps + [offset + extra for offset in distances[1:]]
+                        continue
                 baseline, previous_top, count = placed
                 row_index += 1
                 items = items[count:]
@@ -421,6 +439,7 @@ class PageLayout:
         flush()
 
         if figure is not None and figure.side != "full" and figure.height_mm is None:
+            self.growing.discard(figure.id)
             x0, area_top, x1, _ = self.figures[figure.id]
             area_bottom = max(self.bottom, area_top + figure.min_height_mm)
             if area_bottom > area_top:
@@ -473,6 +492,30 @@ class PageLayout:
         self.rng.setstate(best_state)
         return placement, count
 
+    def below_figures(self, items, distances, block, index, angle, indent, start):
+        """A row that fits beside no figure: the full width from the bottom of a finished area below start.
+
+        The bottom of an automatic side figure is known only once its block is over, so such an
+        area is of no help while it grows. A running legacy diagram narrows every row of its
+        block: the try is made from its lower edge on, and the block keeps the full width once
+        a row is there. -> what row() returns, or None.
+        """
+        bottoms = {box[3] for key, box in self.figures.items() if key not in self.growing and box[3] > start}
+        active, placed = self.active, None
+        if active:
+            limit = active[3] + DIAGRAM_CLEARANCE
+            bottoms = {bottom for bottom in bottoms if bottom >= limit} | {limit}
+            self.below_diagram = True
+        try:
+            for bottom in sorted(bottoms):
+                placed = self.row(items, distances, block, index, angle, indent, bottom, None, bottom)
+                if placed is not None:
+                    return placed
+        finally:
+            if active and placed is None:
+                self.below_diagram = False
+        return None
+
     def row(self, items, distances, block, index, angle, indent, start, baseline, previous_top):
         initial_state = self.rng.getstate()
         shift = self.rng.choice((-1, 1)) * self.rng.uniform(2, 7) if index and self.rng.random() < 0.68 else 0
@@ -486,7 +529,7 @@ class PageLayout:
             prefix, offsets = items[:count], distances[:count]
             placement, narrowed = self.wrap_row(prefix, offsets, index, angle, desired_x, start_y, state)
             if placement is None:
-                if not self.figures:
+                if not self.figures and not self.active:
                     raise FitError(f"Rotated row is too wide: {items[0].text}")
                 continue
             if narrowed or count < len(items):
@@ -498,22 +541,28 @@ class PageLayout:
         return None
 
     def verify(self):
+        # Plain ValueError, not FitError: a broken invariant is a fault of the layout, and
+        # layout() must not mend it by trying a smaller scale.
         for piece in self.ink:
             x0, y0, x1, y1 = piece.box
-            assert min(x0, y0, PAGE_W - x1, PAGE_H - y1) >= self.margin - 0.001
+            if min(x0, y0, PAGE_W - x1, PAGE_H - y1) < self.margin - 0.001:
+                raise ValueError(f"Ink of {piece.ink.text!r} leaves the page margin.")
             for diagram in self.figures.values():
-                assert not enters_diagram((x0, y0, x1, y1), diagram), "ink enters reserved figure area"
+                if enters_diagram((x0, y0, x1, y1), diagram):
+                    raise ValueError("ink enters reserved figure area")
             for diagram in self.legacy_diagrams:
-                assert not enters_diagram((x0, y0, x1, y1), diagram, DIAGRAM_CLEARANCE), "ink enters legacy diagram area"
+                if enters_diagram((x0, y0, x1, y1), diagram, DIAGRAM_CLEARANCE):
+                    raise ValueError("ink enters legacy diagram area")
         for dx0, dy0, dx1, dy1 in self.diagrams:
-            assert dx0 >= self.margin - 0.001 and dx1 <= PAGE_W - self.margin + 0.001
-            assert dy0 >= self.margin - 0.001 and dy1 <= PAGE_H - self.margin + 0.001
+            if min(dx0, dy0, PAGE_W - dx1, PAGE_H - dy1) < self.margin - 0.001:
+                raise ValueError("reserved figure area leaves the page margin.")
         # Compare rows in writing order, rather than symbols within an equation.
         for i, above in enumerate(self.rows):
             for below in self.rows[i + 1:]:
                 if above["bounds_mm"][3] + .25 <= below["bounds_mm"][1]:
                     continue
-                assert all(vertical_clearance(a, b) >= .24 for a in above["polygons"] for b in below["polygons"])
+                if not all(vertical_clearance(a, b) >= .24 for a in above["polygons"] for b in below["polygons"]):
+                    raise ValueError(f"Rows overlap: {above['text']!r} and {below['text']!r}.")
 
 
 def validate_margin(margin):
@@ -557,5 +606,5 @@ def layout(pages, cache, seed, margin, *, size_factor=None, density=None):
                 result.append(page)
             return result, size
         except FitError as error:
-            errors.append(str(error))
+            errors.append(f"Page {page_index}: {error}")
     raise FitError(f"Cannot fit the requested A4 pages. {errors[-1]}")

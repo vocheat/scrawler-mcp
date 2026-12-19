@@ -7,10 +7,12 @@ import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-# install.py writes here the absolute locations of the programs started at run time.
+# install.py writes here the Scrawler-open commit, the weights revision and the absolute locations of the
+# programs started at run time.
 INSTALL_RECORD = ROOT / ".scrawler-install.json"
-# uv command that runs layout and export with pymupdf and pillow.
-EXPORT = ["run", "--quiet", "--no-project", "--python", "3.12", "--with", "pymupdf", "--with", "pillow"]
+# uv command that runs layout and export. pymupdf and pillow are pinned to the versions the export was checked
+# with: a later release may change the pages.
+EXPORT = ["run", "--quiet", "--no-project", "--python", "3.12", "--with", "pymupdf==2.3", "--with", "pillow==13.0.0"]
 
 
 def utf8_streams() -> None:
@@ -31,17 +33,22 @@ def environment_python(environment: Path) -> Path:
     return environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
+def read_record(record: Path | None = None) -> dict:
+    """The document install.py wrote: model commit, weights revision and tools. Empty without a readable one."""
+    try:
+        document = json.loads((INSTALL_RECORD if record is None else record).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return document if isinstance(document, dict) else {}
+
+
 def installed_tools(record: Path | None = None) -> dict:
     """Programs located by install.py as {name: absolute path}. Empty without a record.
 
     A desktop MCP client may start the server without the shell PATH, so the
     recorded locations are used before PATH.
     """
-    try:
-        document = json.loads((INSTALL_RECORD if record is None else record).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    tools = document.get("tools") if isinstance(document, dict) else None
+    tools = read_record(record).get("tools")
     if not isinstance(tools, dict):
         return {}
     return {name: Path(path) for name, path in tools.items()

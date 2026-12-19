@@ -1,7 +1,9 @@
 """Conservative PDF text normalization and local review before ink generation."""
 
 from copy import deepcopy
+from datetime import datetime
 from hashlib import sha256
+from itertools import count
 import json
 from math import isfinite
 from pathlib import Path
@@ -39,12 +41,19 @@ OPERATOR = r"[+\-−±∓×÷⋅·∙=≠<>≤≥≈/→∈∉]"
 SUFFIX = "".join(SUPERSCRIPTS) + "".join(SUBSCRIPTS) + "°′"
 ATOM = rf"(?:{FUNCTIONS}|[A-Za-z{''.join(GREEK)}∞]|[0-9]+(?:[.,][0-9]+)?|[()\[\]|])"
 CHAIN = rf"(?:{ATOM}[{SUFFIX}']*)+"
-INLINE_MATH = re.compile(
-    rf"(?<![\w./@])(?:[+\-−±∓]\s*)?(?:(?:{FUNCTIONS})[ ]+)?{CHAIN}"
-    rf"(?:\s*{OPERATOR}\s*(?:[+\-−±∓]\s*)?{CHAIN})*(?![\w/@]|\.[\w])"
-)
+# One operand with its sign and function name, as in "sin x" or "-cos x". The chain is atomic: without that,
+# a long run of letters is split into atoms in exponentially many ways before a match is given up.
+LINK = rf"(?:[+\-−±∓]\s*)?(?:(?:{FUNCTIONS})[ ]+)?(?>{CHAIN})"
+# A chain does not start right after ^ or _: the flat "x^2" is left to the review instead of "x^$2$".
+INLINE_MATH = re.compile(rf"(?<![\w./@^_]){LINK}(?:\s*{OPERATOR}\s*{LINK})*(?![\w/@]|\.[\w])")
 SCRIPT_RUN = re.compile(rf"([{''.join(SUPERSCRIPTS)}]+)|([{''.join(SUBSCRIPTS)}]+)")
 STRONG_FORMULA = re.compile(rf"[{''.join(SYMBOLS)}{SUFFIX}=<>+]|(?:{FUNCTIONS})(?:\(| )")
+# A function name that the LaTeX replacement left as plain letters, as the last word of "sin x = cos".
+BARE_FUNCTION = re.compile(rf"(?<![\\A-Za-z{{])(?:{FUNCTIONS})(?![A-Za-z])")
+SIGNS = "+-−±∓"
+# A match that starts with a sign right after such a character continues an expression to the left, as the
+# "+ y" of "x^2 + y^2" continues "x^2".
+FRAGMENT_LEFT = re.compile(rf"[A-Za-z0-9)\]{''.join(GREEK)}{SUFFIX}]$")
 FLAT_MATH = re.compile(r"[=+^_±∓×÷⋅∙≠≤≥≈−∫∮∂√∑∏∈∉∇∞→]|[\u2070-\u209f]")
 DELIMITER = re.compile(r"(?<!\\)\$")
 TEX_TOKEN = re.compile(r"\\(?:[A-Za-z]+|.)|[{}%]")
@@ -53,6 +62,9 @@ ALWAYS_AMBIGUOUS = frozenset("√∛∜∫∬∭∮∯∰∑∏½¼¾⅐⅑⅒�
 
 def _math_replacement(match):
     value = match[0]
+    # A sign that continues an expression to the left, as the "+ y" of "x^2 + y^2", is no formula of its own.
+    if value[0] in SIGNS and FRAGMENT_LEFT.search(match.string[:match.start()].rstrip()):
+        return value
     if not STRONG_FORMULA.search(value):
         return value
     # Never typeset arbitrary Latin words that happened to be consumed as adjacent variables.
@@ -69,6 +81,8 @@ def _math_replacement(match):
     value = re.sub(rf"\b({FUNCTIONS})(?=[( ])", lambda found: (
         r"\operatorname{" + found[1] + r"}\," if found[1] in ("Re", "Im") else "\\" + found[1] + " "
     ), value)
+    if BARE_FUNCTION.search(value):
+        return match[0]  # typeset as letters, "cos" would read as c·o·s: leave the text to the review
     value = SCRIPT_RUN.sub(lambda found: (
         "^{" + "".join(SUPERSCRIPTS[char] for char in found[1]) + "}" if found[1]
         else "_{" + "".join(SUBSCRIPTS[char] for char in found[2]) + "}"
@@ -279,6 +293,24 @@ def _apply_review(review, draft, pages, work):
         page["reviewed"] = True
 
 
+def _store_draft(draft, work):
+    """Write the review draft. A draft of another extraction is kept beside it under a time label."""
+    path = work / REVIEW_NAME
+    if path.exists():
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8-sig"))
+        except ValueError:
+            return  # not readable: the file is reported when it is given back as a review
+        if isinstance(previous, dict) and previous.get("source_fingerprint") == draft["source_fingerprint"]:
+            return  # the same extraction: the filled draft in progress is kept
+        label = f"{path.stem}-{datetime.now():%Y%m%d-%H%M%S-%f}"
+        archive, number = path.with_name(f"{label}{path.suffix}"), count(1)
+        while archive.exists():
+            archive = path.with_name(f"{label}_{next(number)}{path.suffix}")
+        path.replace(archive)
+    path.write_text(_json_text(draft), encoding="utf-8")
+
+
 def prepare_content(extracted: dict, work: Path, review_file: Path | None = None) -> dict:
     """Normalize extracted text and require explicit decisions for uncertain regions."""
     content = deepcopy(extracted)
@@ -303,14 +335,15 @@ def prepare_content(extracted: dict, work: Path, review_file: Path | None = None
     if not flagged and review_file is None:
         return content
     draft = {"version": REVIEW_VERSION, "source_fingerprint": _reference(extracted), "pages": flagged}
-    if flagged:
-        draft_path = work / REVIEW_NAME
-        if not draft_path.exists():
-            draft_path.write_text(_json_text(draft), encoding="utf-8")
-        content["review_file"] = REVIEW_NAME
+    review = None
     if review_file is not None:
+        # Read before a stale draft at the same path is archived and replaced.
         review = json.loads(review_file.read_text(encoding="utf-8-sig"), object_pairs_hook=_strict_object,
                             parse_constant=_bad_constant)
+    if flagged:
+        _store_draft(draft, work)
+        content["review_file"] = REVIEW_NAME
+    if review is not None:
         _apply_review(review, draft, {page["page"]: page for page in content["pages"]}, work)
         content["review_required"] = False
     return content

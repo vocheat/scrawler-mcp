@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 import runtime
+from generate import select_reference
 from paginate import paginate
 from pdf_content import prepare_content
 from pdf_extract import extract_pdf
@@ -55,7 +56,7 @@ def _new_job(pdf):
     for i in count(1):
         job = base if i == 1 else base.with_name(f"{base.name}_{i}")
         try:
-            job.mkdir()
+            job.mkdir(parents=True)  # generations/ itself may still be missing after a fresh installation
         except FileExistsError:
             continue
         work = job / "work"
@@ -86,22 +87,24 @@ def _lock(work):
 
 
 def _snapshot_reference(work, args, job):
+    """Copy the selected sample into the job, so that --resume keeps it when the default changes."""
     directory = work / "pdf-reference"
     paths = (directory / "sample.npy", directory / "sample.txt")
     if not args.reference and all(path.is_file() for path in paths):
         return paths
-    directory.mkdir(exist_ok=True)
-    if args.reference:
-        original = (args.reference, args.reference_text)
-    else:
-        original = (ROOT / "references/my_line.npy", ROOT / "references/my_line.txt")
-    if not all(path.is_file() for path in original):
-        raise ValueError("Handwriting reference is missing. Supply both --reference and --reference-text.")
-    for source, target in zip(original, paths):
-        if source.resolve() != target.resolve():
-            shutil.copyfile(source, target)
-    job["reference"] = [{"original": str(source.resolve()), "sha256": _digest(target)}
-                        for source, target in zip(original, paths)]
+    temporary = None
+    try:
+        # Same choice as generate.py: the explicit pair, else references/my_line.*, else the public sample.
+        sample, transcription, temporary = select_reference(args.reference, args.reference_text)
+        directory.mkdir(exist_ok=True)
+        for source, target in zip((sample, transcription), paths):
+            if source.resolve() != target.resolve():
+                shutil.copyfile(source, target)
+        job["reference"] = [{"original": str(source), "sha256": _digest(target)}
+                            for source, target in zip((sample, transcription), paths)]
+    finally:
+        if temporary is not None:
+            temporary.cleanup()
     return paths
 
 
@@ -219,6 +222,7 @@ def _process(work, args):
 
 
 def main():
+    runtime.utf8_streams()
     cli = argparse.ArgumentParser(description=__doc__)
     start = cli.add_mutually_exclusive_group(required=True)
     start.add_argument("--input", type=Path)
