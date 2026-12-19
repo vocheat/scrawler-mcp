@@ -1,0 +1,13 @@
+[project]
+name = "scrawler-mcp"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["pydantic>=2.10,<3"]
+
+[project.optional-dependencies]
+export = ["pymupdf", "pillow", "numpy"]
+mcp = ["mcp==1.26.0", "pillow==12.3.0"]
+
+[build-system]
+requires = ["uv_build>=0.9,<1.0"]
+build-backend = "uv_build"

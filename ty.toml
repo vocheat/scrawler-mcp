@@ -1,0 +1,19 @@
+[environment]
+python-version = "3.12"
+python-platform = "all"
+extra-paths = ["src", "model"]
+
+[src]
+exclude-scripts = false
+
+[rules]
+all = "error"
+
+[analysis]
+respect-type-ignore-comments = false
+return-type-inference = "always"
+strict-equality-semantics = true
+strict-generic-narrowing = true
+
+[terminal]
+error-on-warning = true

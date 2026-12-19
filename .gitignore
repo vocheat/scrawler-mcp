@@ -14,8 +14,6 @@ __pycache__/
 # User material and local instructions.
 /generations/
 /references/*
-!/references/README.md
-/AGENTS.md
 /tools/scrawler/PLAN.md
 .env
 .env.*

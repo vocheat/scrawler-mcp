@@ -1,0 +1,62 @@
+name: Python quality
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ruff:
+    name: Ruff ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: lint
+            args: check --ignore-noqa
+          - check: format
+            args: format --check
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.13.6"
+          enable-cache: false
+      - run: uvx ruff@0.17.8 ${{ matrix.args }} --output-format github .
+
+  ty:
+    name: ty
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check out the Scrawler-open source for import resolution
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Levos06/Scrawler-open
+          ref: ed97ff135c8aee81236265cba5a3ec783ee60fab
+          path: model
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.13.6"
+          enable-cache: false
+      - name: Install dependencies for type checking
+        run: |
+          uv venv --python 3.12
+          uv pip install --torch-backend cpu -r model/requirements.txt --editable ".[mcp,export]"
+      - run: uvx ty@1.5.0 check --python .venv --output-format github .

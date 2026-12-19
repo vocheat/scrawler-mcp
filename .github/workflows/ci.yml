@@ -6,7 +6,7 @@ name: CI
 on:
   push:
     branches: [main]
-    paths: ["tools/scrawler/**", ".github/workflows/ci.yml", ".gitignore"]
+    paths: ["src/**", "tests/**", "pyproject.toml", "tools/scrawler/**", ".github/workflows/ci.yml", ".gitignore"]
   workflow_dispatch:
 
 concurrency:
@@ -64,11 +64,11 @@ jobs:
       - name: Show the installation
         run: cat install.json
       - name: Unit tests in the model environment
-        run: ${{ steps.python.outputs.model }} -X utf8 -B -m unittest discover -s tools/scrawler -p "test_*.py"
+        run: ${{ steps.python.outputs.model }} -X utf8 -B -m unittest discover -s tests -p "test_*.py"
       - name: Export tests
-        run: uv run --no-project --python 3.12 --with pymupdf --with pillow python -X utf8 -B -m unittest discover -s tools/scrawler -p test_export.py
+        run: uv run --no-project --python 3.12 --with-editable ".[export]" python -X utf8 -B -m unittest discover -s tests -p test_export.py
       - name: MCP server tests
-        run: ${{ steps.python.outputs.mcp }} -X utf8 -B -m unittest discover -s tools/scrawler -p test_mcp_server.py
+        run: ${{ steps.python.outputs.mcp }} -X utf8 -B -m unittest discover -s tests -p test_mcp_server.py
       - name: Generate the sample page through MCP
         run: ${{ steps.python.outputs.mcp }} -X utf8 -B tools/scrawler/mcp_smoke.py --minimal-path --timeout 3000
       - name: Keep the generated page
