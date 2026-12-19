@@ -15,7 +15,7 @@ __pycache__/
 /generations/
 /references/*
 !/references/README.md
-/AGENTS.md
+/AGENTS.local.md
 /tools/scrawler/PLAN.md
 .env
 .env.*

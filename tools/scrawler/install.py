@@ -5,7 +5,7 @@
 Git, Node.js LTS with npm and uv must be on PATH; Python 3.12 comes from uv. The pinned
 Scrawler-open checkout, two Python 3.12 environments, the weights of a pinned revision, MathJax and the MCP
 server dependencies are installed and verified, or only verified with --check-only. --json writes one
-JSON result to stdout while all progress goes to stderr. See INSTALL.md for the model and
+JSON result to stdout while all progress goes to stderr. See README.md for the model and
 weight terms. Only the standard library is imported, so the Python 3.12 supplied by uv can
 start this file.
 """
@@ -107,7 +107,7 @@ def find_programs(record: Path) -> tuple[dict[str, Path], list[tuple[str, Path]]
         found = runtime.tool_path(name, record)
         if found is None:
             raise InstallError(f"Required command '{name}' was not found in PATH. "
-                               "See INSTALL.md, then open a new terminal window.")
+                               "See README.md, then open a new terminal window.")
         programs[name] = Path(os.path.abspath(found))
         if name in RECORDED and name in recorded and not runtime.usable(recorded[name]):
             gone.append((name, recorded[name]))
@@ -180,12 +180,12 @@ def local_python(environment: Path, uv: Path, check_only: bool) -> Path:
 def torch_build(model_python: Path) -> dict:
     """Version, CUDA build and accelerators of the installed PyTorch, read from its probe as JSON."""
     text = output([model_python, "-I", "-B", "-c", TORCH_BUILD],
-                  "Could not load Scrawler-open Python dependencies. See INSTALL.md")
+                  "Could not load Scrawler-open Python dependencies. See README.md")
     keys = ("torch_version", "cuda_available", "cuda_build", "mps_available")
     try:
         return {key: json.loads(text.strip().splitlines()[-1])[key] for key in keys}
     except (IndexError, KeyError, TypeError, ValueError) as error:
-        raise InstallError(f"Could not read the PyTorch build information. See INSTALL.md ({error}).") from error
+        raise InstallError(f"Could not read the PyTorch build information. See README.md ({error}).") from error
 
 
 def parse_missing_weights(text: str) -> list[str]:

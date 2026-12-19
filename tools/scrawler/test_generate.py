@@ -318,7 +318,7 @@ class GenerationTests(unittest.TestCase):
         code, stderr, calls = self.generate("--input", str(self.work), *self.pair)
         self.assertEqual((code, calls), (1, []))
         self.assertEqual(stderr, f"ERROR: The model environment is missing: {self.python}. "
-                                 "Run install.py; see INSTALL.md.\n")
+                                 "Run install.py; see README.md.\n")
         self.python.touch()
         self.record.unlink()
         empty = self.root / "empty"
@@ -326,7 +326,7 @@ class GenerationTests(unittest.TestCase):
         with patch.dict(os.environ, {"PATH": str(empty)}):
             code, stderr, calls = self.generate("--input", str(self.work), *self.pair)
         self.assertEqual((code, calls), (1, []))
-        self.assertEqual(stderr, "ERROR: uv was not found. Install it as described in INSTALL.md.\n")
+        self.assertEqual(stderr, "ERROR: uv was not found. Install it as described in README.md.\n")
 
     def test_an_explicit_reference_pair_is_used_as_given(self):
         self.enter(self.root)

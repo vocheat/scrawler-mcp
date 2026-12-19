@@ -215,7 +215,7 @@ def generator_path() -> list[str]:
     if tool_path("uv") is None:
         missing.append("uv")
     if missing:
-        raise RuntimeError(f"Missing {', '.join(missing)}. Follow INSTALL.md to prepare the generator.")
+        raise RuntimeError(f"Missing {', '.join(missing)}. Follow README.md to prepare the generator.")
     return [sys.executable, "-X", "utf8", str(Path(__file__).with_name("generate.py"))]
 
 

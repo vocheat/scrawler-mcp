@@ -210,7 +210,7 @@ class RecordTest(TemporaryFolder):
             del on_path["git"]
             with self.assertRaisesRegex(install.InstallError,
                                         "^Required command 'git' was not found in PATH\\. "
-                                        "See INSTALL.md, then open a new terminal window\\.$"):
+                                        "See README.md, then open a new terminal window\\.$"):
                 install.find_programs(record)
 
 
@@ -331,7 +331,7 @@ class ParsingTest(TemporaryFolder):
         with patch.object(install, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):
             with self.assertRaisesRegex(install.InstallError,
                                         "^Could not load Scrawler-open Python dependencies\\. "
-                                        "See INSTALL.md \\(exit 1\\)\\.$"):
+                                        "See README.md \\(exit 1\\)\\.$"):
                 install.torch_build("python")
 
     def test_weights_download_turns_xet_off_only_when_the_user_left_it_alone(self):
@@ -649,7 +649,7 @@ class SimulatedInstallationTest(TemporaryFolder):
                        "environment. Move it aside and rerun install.py."),
             ("PyTorch does not import in a check", ("--check-only", "--json"), {},
              lambda m: complete(m, (model_venv,)), (),
-             lambda m: "Could not load Scrawler-open Python dependencies. See INSTALL.md (exit 1)."),
+             lambda m: "Could not load Scrawler-open Python dependencies. See README.md (exit 1)."),
             ("MathJax missing in a check", ("--check-only", "--json"), {}, lambda m: complete(m, ("mathjax",)), (),
              lambda m: "MathJax is unavailable. Run install.py to install it (exit 1)."),
             ("MCP dependencies missing in a check", ("--check-only", "--json"), {},

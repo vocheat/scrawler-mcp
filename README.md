@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/vocheat/scrawler-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/vocheat/scrawler-mcp/actions/workflows/ci.yml)
 
-**English.** Scrawler turns marked plain text into handwritten A4 pages with Russian text and LaTeX formulas, and ships as a local stdio MCP server. Send the repository link to your AI agent: it installs the pipeline, connects the server, solves the task or takes a ready solution, and returns a PDF. The pipeline runs on Windows, macOS and Linux on an NVIDIA GPU, Apple Silicon or the CPU. The model weights are for non-commercial use. Setup and client configuration are in [MCP.md](MCP.md); the agent workflow is in [the Scrawler MCP skill](.agents/skills/scrawler-mcp/SKILL.md).
+**English.** Scrawler turns marked plain text into handwritten A4 pages with Russian text and LaTeX formulas, and ships as a local stdio MCP server. Send the repository link to your AI agent: it installs the pipeline, connects the server, solves the task or takes a ready solution, and returns a PDF. The pipeline runs on Windows, macOS and Linux on an NVIDIA GPU, Apple Silicon or the CPU. The model weights are for non-commercial use. See the [quick start](#быстрый-старт) and the [Scrawler MCP skill](.agents/skills/scrawler-mcp/SKILL.md).
 
 ## Что это такое
 
@@ -10,11 +10,114 @@ Scrawler — локальный генератор почерка. Он полу
 
 В виде MCP-сервера Scrawler подключается к ИИ-агенту в Codex, OpenCode, Claude Desktop, Cursor и других клиентах с локальным `stdio`. Агент решает задачу или берёт готовое решение, размечает страницы в TXT и вызывает генерацию. Сервер проверяет разметку, создаёт PDF и PNG и отдаёт их агенту для сверки. Штрихи рассчитываются на машине пользователя.
 
+## Быстрый старт
+
+1. Установите Git, Node.js LTS с npm и `uv`. Python 3.12 скачает `uv`. [Команды для Windows, macOS и Linux](tools/scrawler/README.md#системные-инструменты)
+2. Склонируйте репозиторий и запустите установщик из корня клона.
+
+   ```sh
+   git clone https://github.com/vocheat/scrawler-mcp.git Scrawler
+   cd Scrawler
+   uv run --no-project --python 3.12 tools/scrawler/install.py --json
+   ```
+
+   Дождитесь `status: ready`. Установщик подготовит модель, веса, MathJax и окружение сервера. Поля `mcp.command` и `mcp.args` содержат готовые пути для конфигурации.
+3. [Подключите MCP-клиент](#подключение-mcp-клиента), откройте новый сеанс и попросите агента, например, «Реши задачи 12–14 и оформи решение от руки на A4». Для первого запуска можно попросить агента сгенерировать пробный лист по ссылке на этот репозиторий.
+
+[Проверка подключения и пробный вызов](tools/scrawler/README.md#проверка-mcp-сервера) · [Инструкции для агента](.agents/skills/scrawler-mcp/SKILL.md) · [Генерация из терминала](#использование-без-mcp)
+
+## Подключение MCP-клиента
+
+Добавьте сервер `scrawler` к существующим настройкам клиента. Подставьте абсолютные пути из `mcp.command` и `mcp.args` вывода установщика. В примерах указан путь Windows, в macOS и Linux интерпретатор находится в `tools/scrawler/mcp/.venv/bin/python` внутри клона. Каждый аргумент храните отдельным элементом массива, в том числе когда в пути есть пробелы.
+
+Для генерации задайте таймаут клиента больше `timeout_seconds` инструмента. По умолчанию у инструмента 600 секунд, у клиента можно задать 660 секунд. Для длинного задания увеличьте оба значения. После изменения настроек откройте новый сеанс.
+
+### Codex
+
+В пользовательском `~/.codex/config.toml` добавьте таблицу `mcp_servers.scrawler`. Таймауты заданы в секундах. [Справочник конфигурации Codex](https://learn.chatgpt.com/docs/config-file/config-reference)
+
+```toml
+[mcp_servers.scrawler]
+command = "C:/Projects/Scrawler/tools/scrawler/mcp/.venv/Scripts/python.exe"
+args = ["C:/Projects/Scrawler/tools/scrawler/mcp_server.py"]
+startup_timeout_sec = 30
+tool_timeout_sec = 660
+```
+
+Проверьте запись через `codex mcp list`. В интерактивном CLI команда `/mcp` показывает подключение и доступные инструменты. [MCP в Codex](https://developers.openai.com/codex/mcp)
+
+### OpenCode
+
+В проекте, из которого будете запускать OpenCode, добавьте сервер в `opencode.json` или `opencode.jsonc`. Для OpenCode V2 используйте `mcp.servers`. `codemode` со значением `false` открывает инструменты напрямую, а `protocol` со значением `legacy` использует инициализацию MCP по `stdio`. Таймаут в миллисекундах. [MCP в OpenCode](https://opencode.ai/docs/mcp-servers/)
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "scrawler": {
+        "type": "local",
+        "command": [
+          "C:/Projects/Scrawler/tools/scrawler/mcp/.venv/Scripts/python.exe",
+          "C:/Projects/Scrawler/tools/scrawler/mcp_server.py"
+        ],
+        "protocol": "legacy",
+        "codemode": false,
+        "timeout": { "execution": 660000 }
+      }
+    }
+  }
+}
+```
+
+Для OpenCode V1 используйте структуру ниже. [Отличия конфигураций V1 и V2](https://opencode.ai/docs/migrate-v1#mcp-servers)
+
+```json
+{
+  "mcp": {
+    "scrawler": {
+      "type": "local",
+      "command": [
+        "C:/Projects/Scrawler/tools/scrawler/mcp/.venv/Scripts/python.exe",
+        "C:/Projects/Scrawler/tools/scrawler/mcp_server.py"
+      ],
+      "enabled": true
+    }
+  }
+}
+```
+
+Из этого проекта выполните `opencode mcp list` и проверьте, что `scrawler` подключён.
+
+В V2 таймаут `timeout.execution` можно настроить отдельно для Scrawler. В V1 поведение таймаута зависит от версии клиента.
+
+### Клиенты с `mcpServers` в JSON
+
+Этот формат подходит для `.cursor/mcp.json` и Claude Desktop. В Windows конфигурация Claude Desktop находится в `%APPDATA%/Claude/claude_desktop_config.json`, в macOS — в `~/Library/Application Support/Claude/claude_desktop_config.json`. Для другого клиента проверьте расположение файла, ключ раздела серверов и настройку таймаута. [Подключение локального MCP-сервера](https://py.sdk.modelcontextprotocol.io/get-started/real-host/)
+
+```json
+{
+  "mcpServers": {
+    "scrawler": {
+      "command": "C:/Projects/Scrawler/tools/scrawler/mcp/.venv/Scripts/python.exe",
+      "args": ["C:/Projects/Scrawler/tools/scrawler/mcp_server.py"]
+    }
+  }
+}
+```
+
+Для расчёта на CPU задайте `SCRAWLER_DEVICE=cpu` в `env` записи сервера у Codex или клиента с `mcpServers`. В OpenCode используется `environment`. Если в журнале есть `could not create a primitive`, добавьте `SCRAWLER_DISABLE_MKLDNN=1`. [Настройки ускорения](tools/scrawler/README.md#установщик-и-ускорение)
+
+Клиент может передавать аргументы инструментов и изображения своему провайдеру модели. Штрихи и экспорт рассчитываются локально.
+
 ## Так выглядит результат
 
 ![Пример рукописной страницы с формулами и местом под рисунок](assets/example-page.png)
 
-Страница получена из приведённого исходника публичным эталоном HWR200. Справа от условия оставлено чистое место под рисунок: его положение и размер заданы строкой `@figure`, а остальное рассчитал генератор.
+Страница получена с публичным эталоном HWR200. Директива `@figure` оставляет справа от условия чистое место под рисунок.
+
+<details>
+<summary>Исходник страницы</summary>
 
 ```text
 // @page id=01 format=A4
@@ -43,6 +146,8 @@ $t=\frac{v_0\pm\sqrt{v_0^2-2gh}}{g}=\frac{20\pm\sqrt{400-300}}{10}=\frac{20\pm10
 // @endblock
 ```
 
+</details>
+
 ## Возможности
 
 - **Русский текст и формулы LaTeX.** Степени, индексы, дроби, корни, интегралы с пределами и скобки записываются полными выражениями в `$…$`. MathJax рассчитывает расположение элементов, модель почерка рисует знаки.
@@ -55,85 +160,24 @@ $t=\frac{v_0\pm\sqrt{v_0^2-2gh}}{g}=\frac{20\pm\sqrt{400-300}}{10}=\frac{20\pm10
 - **Работа через MCP.** Инструменты `validate_pages`, `generate_pages`, `redraw_fragments` и `inspect_image` проверяют разметку, запускают генерацию, перерисовывают отдельные фрагменты готового листа с сохранением масштаба и показывают агенту страницы. Задание продолжается теми же страницами после проверки компоновки, сбоя или таймаута: `resume_job_id` берёт штрихи из кэша и не пишет их заново.
 - **Windows, macOS и Linux.** Одна команда установки. Ускорение на NVIDIA CUDA и Apple Silicon MPS выбирается автоматически, CPU работает медленнее.
 
-## Быстрый старт
-
-Нужны Git, Node.js LTS с npm и `uv`; Python 3.12 установит `uv`. Способы установки по системам — в [INSTALL.md](INSTALL.md#1-установите-инструменты).
-
-1. Установите пайплайн и модель:
-
-   ```sh
-   git clone https://github.com/vocheat/scrawler-mcp.git Scrawler
-   cd Scrawler
-   uv run --no-project --python 3.12 tools/scrawler/install.py
-   ```
-
-   Установщик скачивает закреплённую версию Scrawler-open, веса с Hugging Face фиксированной ревизии, MathJax и зависимости, затем печатает команду запуска сервера.
-
-2. Добавьте сервер `scrawler` в конфигурацию своего MCP-клиента. Пути возьмите из полей `mcp.command` и `mcp.args` вывода установщика. Примеры для Codex, OpenCode и клиентов с `mcpServers` — в [MCP.md](MCP.md#подключите-mcp-клиент).
-
-   ```json
-   {
-     "mcpServers": {
-       "scrawler": {
-         "command": "/home/user/Scrawler/tools/scrawler/mcp/.venv/bin/python",
-         "args": ["/home/user/Scrawler/tools/scrawler/mcp_server.py"]
-       }
-     }
-   }
-   ```
-
-3. Откройте новый сеанс клиента и попросите агента, например: «Реши задачи 12–14 и оформи решение от руки на A4». Можно просто передать агенту ссылку на репозиторий и попросить установить Scrawler по `MCP.md`.
-
-Генерация занимает от минуты на короткий лист до нескольких минут на страницу с множеством формул; точные замеры — в разделе [Требования и производительность](#требования-и-производительность). Клиенту нужен таймаут вызова инструмента больше 10 минут. Порядок работы агента и проверки листов описан в [skill Scrawler MCP](.agents/skills/scrawler-mcp/SKILL.md); подробности инструментов — в [MCP.md](MCP.md#инструменты-сервера).
-
 ## Использование без MCP
 
-Страницы генерируются одной командой из корня репозитория. Положите исходники в `generations/<задача>/work/` и запустите генератор интерпретатором модели: в macOS и Linux это `model/.venv/bin/python`, в Windows — `model\.venv\Scripts\python.exe`.
+Положите исходники в `generations/<задача>/work/` и запустите генератор из корня репозитория. При запуске папка `output/` задачи должна отсутствовать.
 
 ```sh
-model/.venv/bin/python tools/scrawler/generate.py --input generations/2026-12-19_smoke-test/work --seed 42 --check-seeds 2
+model/.venv/bin/python tools/scrawler/generate.py --input 'generations/ИМЯ_ЗАДАЧИ/work'
 ```
 
 ```powershell
-& ./model/.venv/Scripts/python.exe tools/scrawler/generate.py --input ./generations/2026-12-19_smoke-test/work --seed 42 --check-seeds 2
+$env:PYTHONUTF8 = '1'
+& ./model/.venv/Scripts/python.exe tools/scrawler/generate.py --input './generations/ИМЯ_ЗАДАЧИ/work'
 ```
 
-Готовые файлы появятся в `generations/<задача>/output/`, исходники, отчёт компоновки и лист проверки останутся в `work/`. `--check-seeds N` дополнительно раскладывает N следующих seed, каждый в своём масштабе; `--size-factor F --density D` (вместе) закрепляет масштаб прежнего отчёта для всех seed. Подробное руководство по разметке, параметрам и проверке результата: [tools/scrawler/README.md](tools/scrawler/README.md).
+Готовые страницы и общий `pages.pdf` появятся в `output/`, исходники и отчёт компоновки останутся в `work/`. [Пробный лист из терминала](tools/scrawler/README.md#пробная-генерация-из-терминала) · [Параметры генератора](tools/scrawler/README.md#3-запуск-одной-командой) · [Входной PDF](tools/scrawler/README.md#9-pdf--рукопись-pdf_pipelinepy)
 
 ## Формат исходника
 
-Каждая страница — отдельный файл UTF-8. Директивы начинаются с `// @` и в почерк не попадают.
-
-```text
-// @page id=01 format=A4
-// @block id=B01 role=setup task=28.25.1
-28.25.1
-
-$I=\int_0^2\frac{\sqrt{x(2-x)}}{x+3}\,dx.$
-
-Условие с формулой $f(z)=\ldots$ и продолжением текста.
-// @endblock
-
-// @block id=B02 role=calculation task=28.25.1
-Выкладка.
-$2iI=2\pi i\left(\operatorname{Res}_{-3}f+\operatorname{Res}_{\infty}f\right).$
-// @endblock
-```
-
-- `@page` начинает лист, поддерживается только A4.
-- `@block … @endblock` задаёт логический блок с ролью `setup`, `calculation`, `generalization`, `continuation` или `figure`. Роль задаёт интервалы между блоками и не меняет почерк.
-- `@figure` оставляет чистую область сбоку листа или на всю ширину под будущий рисунок, график или схему. Текст обтекает область и возвращается на полную ширину под её нижней границей.
-- Формулы записываются в одиночных `$…$`. Обычные строки с `//` без `@` игнорируются.
-
-Разметка задаёт порядок блоков, стороны и размеры пустых областей. Точное положение строк, наклон и переносы рассчитывает генератор по измеренным штрихам и seed. Прежний формат `pages.md` поддерживается для совместимости.
-
-## Как устроена генерация
-
-1. **Разбор.** Исходник проверяется: неизвестные директивы, вложенные блоки, незакрытые формулы, повторные идентификаторы областей и область, привязанная не к своему блоку, вызывают ошибку с именем файла и номером строки.
-2. **Штрихи.** Для каждой строки текста и каждой полной формулы модель генерирует варианты по эталону почерка. MathJax рассчитывает размеры и позиции элементов формулы, а Scrawler рисует знаки. Интегралы, корни, дробные черты и квадратные скобки берутся из траекторий самой модели. Распознаватель перечитывает результат: неузнаваемая строка или формула пишется заново с другими случайными числами. Штрихи кэшируются в `work/ink-cache.json`.
-3. **Компоновка.** Генератор подбирает масштаб и плотность, раскладывает блоки с естественным сдвигом и наклоном, переносит длинные строки по их фактической ширине и держит области рисунков чистыми. Если материал не помещается, он сообщает об этом ошибкой с номером листа; строка, не поместившаяся рядом с рисунком, размещается под его нижней границей.
-4. **Экспорт.** SVG со штрихами без текстовых шрифтов превращается в PDF формата A4 и PNG 300 dpi. Экспорт проверяется: размеры листа, разрешение и белизна областей рисунков.
-5. **Проверка.** В `work/layout-report.json` попадают строки, которые распознаватель прочитал иначе, и формулы с сомнительными знаками. Их увеличенные вырезки собираются на `work/review-sheet.png`. Отчёт и листы проверки обновляются только после успешного экспорта; знаки, которые распознаватель не проверяет, перечислены в `quality.unchecked_symbols`. Фрагмент можно перерисовать, перечислив его в `work/rejected.json` и повторив запуск, а через MCP — одним вызовом `redraw_fragments`: он сохранит прежние страницы и вернёт обновлённые.
+Каждая страница — отдельный файл UTF-8. Директива `@page` задаёт лист, `@block … @endblock` — логический блок, `@figure` — чистую область для рисунка. Формулы записываются целиком в одиночных `$…$`. Служебные строки `//` не попадают в почерк. Прежний формат `pages.md` также поддерживается. [Правила разметки и примеры](tools/scrawler/README.md#2-размеченный-txt-основной-формат)
 
 ## Структура репозитория
 
@@ -152,11 +196,9 @@ $2iI=2\pi i\left(\operatorname{Res}_{-3}f+\operatorname{Res}_{\infty}f\right).$
 | `references/` | Эталоны почерка: пара `my_line.npy` и `my_line.txt` |
 | `generations/` | Папки задач с `work/` и `output/`; создаётся при первой генерации |
 | `model/` | Код и веса Scrawler-open; скачивается установщиком |
-| [INSTALL.md](INSTALL.md) | Установка и запуск |
-| [MCP.md](MCP.md) | Подключение MCP-клиентов и справочник инструментов |
 | [.agents/skills/scrawler-mcp/SKILL.md](.agents/skills/scrawler-mcp/SKILL.md) | Инструкции агенту для работы через MCP |
-| [tools/scrawler/README.md](tools/scrawler/README.md) | Руководство по разметке и генерации для агентов |
-| [PUBLISH.md](PUBLISH.md) | Состав публикации и лицензии |
+| [tools/scrawler/README.md](tools/scrawler/README.md) | Техническое руководство по установке, разметке, генерации, MCP и публикации |
+| [Публикация на GitHub](tools/scrawler/README.md#публикация-на-github) | Состав публикации и лицензии |
 
 ## Требования и производительность
 
@@ -167,14 +209,14 @@ $2iI=2\pi i\left(\operatorname{Res}_{-3}f+\operatorname{Res}_{\infty}f\right).$
 | Место на диске | около 1,3 ГБ с CPU-сборкой PyTorch, около 3,7 ГБ со сборкой CUDA |
 | Устройство расчёта | NVIDIA CUDA, Apple Silicon MPS или CPU; выбирается автоматически, `SCRAWLER_DEVICE=cpu` принудительно |
 
-Время посчитано для пробного листа из [MCP.md](MCP.md#пробный-вызов): строка условия, строка текста и три короткие формулы.
+Время замеряли на коротком листе с текстом и формулами. [Пробный вызов MCP](tools/scrawler/README.md#пробный-вызов)
 
 | Запуск | Windows 11, RTX 3070 | Debian 13, 4 vCPU без GPU |
 | --- | --- | --- |
 | Генератор из командной строки | 61 с | 63 с |
 | Через MCP: проверка компоновки, затем экспорт | 102 с | 241 с |
 
-Страница с 16 формулами и 16 фрагментами текста (пример в начале файла) заняла около 5 минут на RTX 3070 и около 9 минут на четырёх ядрах CPU без GPU. Время растёт с числом формул: каждая пишется с проверкой распознавателем и при сомнении перерисовывается.
+Страница с 16 формулами и 16 фрагментами текста заняла около 5 минут на RTX 3070 и около 9 минут на четырёх ядрах CPU без GPU. Время растёт с числом формул: каждая пишется с проверкой распознавателем и при сомнении перерисовывается.
 
 Установка в уже прогретый кэш `uv` заняла 104 с на Windows и 36 с на Debian. Первый раз `uv` скачивает PyTorch и остальные пакеты, а установщик — около 150 МБ весов и MathJax; скорость зависит от сети. Для клиента MCP задайте таймаут вызова инструмента больше 10 минут.
 

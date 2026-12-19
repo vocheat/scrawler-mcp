@@ -78,7 +78,7 @@ def model_python():
     """The interpreter of model/.venv on this operating system."""
     python = runtime.environment_python(ROOT / "model/.venv")
     if not python.is_file():
-        raise FileNotFoundError(f"The model environment is missing: {python}. Run install.py; see INSTALL.md.")
+        raise FileNotFoundError(f"The model environment is missing: {python}. Run install.py; see README.md.")
     return str(python)
 
 
@@ -86,7 +86,7 @@ def uv_path():
     """uv at its recorded location, else wherever PATH has it."""
     uv = runtime.tool_path("uv", install_record())
     if uv is None:
-        raise FileNotFoundError("uv was not found. Install it as described in INSTALL.md.")
+        raise FileNotFoundError("uv was not found. Install it as described in README.md.")
     return uv
 
 

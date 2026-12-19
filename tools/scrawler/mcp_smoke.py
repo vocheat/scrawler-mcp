@@ -1,4 +1,4 @@
-"""Connect to the installed MCP server as a client and render the sample page of MCP.md.
+"""Connect to the installed MCP server as a client and render the sample page of the MCP guide.
 
     tools/scrawler/mcp/.venv/bin/python tools/scrawler/mcp_smoke.py [--check-only] [--minimal-path] [--timeout 1800]
 
@@ -49,7 +49,7 @@ def server_parameters(minimal: bool) -> StdioServerParameters:
     environment["PATH"] = minimal_path() if minimal else os.environ.get("PATH", "")
     python = runtime.environment_python(TOOLS / "mcp/.venv")
     if not python.is_file():
-        raise RuntimeError(f"{python} is missing. Run the installer first, see INSTALL.md.")
+        raise RuntimeError(f"{python} is missing. Run the installer first, see README.md.")
     return StdioServerParameters(command=str(python), args=[str(TOOLS / "mcp_server.py")], env=environment)
 
 
