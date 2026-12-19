@@ -216,6 +216,83 @@ class LocalToolsTest(unittest.TestCase):
                     ValueError, "13 distinct fragments are named; one call draws again at most 12.*call again"):
                 resolve(*request, strokes=strokes, pages=many)
 
+    def test_queued_redraw_uses_the_latest_rows_boxes_cache_and_scale(self):
+        job = mcp_server.create_job("Queued redraw")
+        work, output = job / "work", job / "output"
+        work.mkdir()
+        (work / "request.json").write_text(json.dumps({
+            "source_paths": ["page_01.txt"], "seed": 42, "margin_mm": 6,
+        }), encoding="utf-8")
+
+        def piece(text, box, variant=0):
+            return {"kind": "text", "text": text, "box_mm": box, "variant": variant}
+
+        lead = piece("Lead", [10, 10, 30, 15])
+        row_box, selected_box = [10, 20, 20, 25], [30, 30, 40, 35]
+        before = [[lead], [piece("One", row_box)], [piece("Two", selected_box)],
+                  [piece("Three", [30, 40, 40, 45])]]
+        after = [[lead, piece("One", [35, 10, 45, 15])], [piece("Two", row_box)],
+                 [piece("Three", selected_box, variant=1)]]
+
+        def publish(rows, size_factor, density):
+            layout = {"pages": [{"rows": [{"pieces": row} for row in rows]}],
+                      "size_factor": size_factor, "density": density}
+            cache = {item["text"]: [{}] * (item["variant"] + 1) for row in rows for item in row}
+            (work / "layout-report.json").write_text(json.dumps(layout), encoding="utf-8")
+            (work / "ink-cache.json").write_text(json.dumps({"items": {"text": cache}}), encoding="utf-8")
+            output.mkdir()
+            for name in ("pages.pdf", "page1.pdf", "page1.svg"):
+                (output / name).write_bytes(b"export")
+            Image.new("1", mcp_server.PNG_SIZE, 1).save(output / "page1.png")
+
+        publish(before, 0.97, 0.88)
+
+        async def redraw_twice():
+            first_running, second_waiting = asyncio.Event(), asyncio.Event()
+
+            class ObservableLock(asyncio.Lock):
+                async def acquire(self):
+                    if self.locked():
+                        second_waiting.set()
+                    return await super().acquire()
+
+            async def generator(command, log, timeout):
+                if log.name == "redraw-1.log":
+                    # Let the second call queue while the first still holds both locks and the old files exist.
+                    first_running.set()
+                    await second_waiting.wait()
+                    log.write_text("layout.FitError: Cannot fit the requested A4 pages.\n"
+                                   "ERROR: Layout or export failed (1).\n", encoding="utf-8")
+                    return 1  # the first redraw retries without its previous scale
+                (work / "rejected.json").unlink()
+                publish(after, 0.91, 0.82)
+                return 0
+
+            with (patch.object(mcp_server, "GENERATION_LOCK", ObservableLock()),
+                  patch.object(mcp_server, "generator_path", return_value=["generate"]),
+                  patch.object(mcp_server, "run_generator", generator)):
+                async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+                    first = group.create_task(mcp_server.redraw_fragments(
+                        job.name, [mcp_server.Fragment(page=1, text="Lead"),
+                                   mcp_server.Fragment(page=1, text="Three")], max_side=400))
+                    await first_running.wait()
+                    second = group.create_task(mcp_server.redraw_fragments(
+                        job.name, [mcp_server.Fragment(page=1, row=1),
+                                   mcp_server.Fragment(page=1, box=(350, 350, 475, 415))], max_side=400))
+            return first.result(), second.result()
+
+        first, second = asyncio.run(redraw_twice())
+        self.assertFalse(first.isError, first.structuredContent)
+        self.assertTrue(first.structuredContent["scale_released"])
+        self.assertFalse(second.isError, second.structuredContent)
+        data = second.structuredContent
+        self.assertEqual([(item["text"], item["variant"], item["row"], item["box_mm"]) for item in data["redrawn"]],
+                         [("Two", 0, 1, row_box), ("Three", 1, 2, selected_box)])
+        self.assertEqual((data["size_factor_before"], data["density_before"]), (0.91, 0.82))
+        command = json.loads((work / "redraw-3.json").read_text(encoding="utf-8"))["command"]
+        start = command.index("--size-factor")
+        self.assertEqual(command[start:start + 4], ["--size-factor", "0.91", "--density", "0.82"])
+
     def test_the_previous_pages_are_archived_and_numbering_goes_on_after_a_failed_run(self):
         job = mcp_server.create_job("Проба")
         work, output = job / "work", job / "output"
@@ -359,6 +436,26 @@ class LocalToolsTest(unittest.TestCase):
         mcp_server.take_generation_lock().close()  # free again with the handle
         self.assertTrue((self.root / "generations" / ".generation.lock").is_file())
 
+    def test_redraw_reports_busy_before_reading_a_missing_layout(self):
+        job = mcp_server.create_job("Busy redraw")
+        work = job / "work"
+        work.mkdir()
+        (work / "request.json").write_text("{}", encoding="utf-8")
+
+        async def redraw():
+            return await mcp_server.redraw_fragments(job.name, [mcp_server.Fragment(page=1, row=0)])
+
+        with patch.object(mcp_server, "GENERATION_LOCK", asyncio.Lock()):
+            with mcp_server.take_generation_lock():
+                busy = asyncio.run(redraw())
+            missing = asyncio.run(redraw())
+
+        self.assertTrue(busy.isError)
+        self.assertEqual(busy.structuredContent["code"], "busy")
+        self.assertTrue(missing.isError)
+        self.assertEqual(missing.structuredContent["code"], "job_error")
+        self.assertIn("no work/layout-report.json", missing.structuredContent["message"])
+
     @unittest.skipUnless(sys.platform == "win32", "job objects exist on Windows only")
     def test_the_windows_job_is_made_once_and_ends_its_processes_with_its_handle(self):
         mcp_server._job.clear()
@@ -412,6 +509,77 @@ class LocalToolsTest(unittest.TestCase):
             mcp_server.continued_job(other.name, [page], None)
         with self.assertRaisesRegex(ValueError, "Use a job_id returned by generate_pages"):
             mcp_server.continued_job("../" + job.name, [page], None)
+
+    def test_queued_resume_uses_the_current_request_and_rechecks_sources(self):
+        async def resume_twice(job, change_source):
+            work = job / "work"
+            first_acquired, second_waiting = asyncio.Event(), asyncio.Event()
+
+            class ObservableLock(asyncio.Lock):
+                async def acquire(self):
+                    if self.locked():
+                        second_waiting.set()
+                    await super().acquire()
+                    if not first_acquired.is_set():
+                        # The second resume queues before the first can replace the request.
+                        first_acquired.set()
+                        await second_waiting.wait()
+                    return True
+
+            async def generator(command, log, timeout):
+                if change_source:
+                    (work / "page_01.txt").write_text(PAGE.replace("x^2=1", "x^2=4"), encoding="utf-8", newline="")
+                (work / "layout-check.json").write_text(json.dumps(report(1)), encoding="utf-8")
+                return 0
+
+            with (patch.object(mcp_server, "GENERATION_LOCK", ObservableLock()),
+                  patch.object(mcp_server, "generator_path", return_value=["generate"]),
+                  patch.object(mcp_server, "run_generator", generator)):
+                async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+                    first = group.create_task(mcp_server.generate_pages(
+                        [PAGE], title="First resume", check_only=True, resume_job_id=job.name))
+                    await first_acquired.wait()
+                    second = group.create_task(mcp_server.generate_pages(
+                        [PAGE], title="Second resume", check_only=True, resume_job_id=job.name))
+            return first.result(), second.result()
+
+        for change_source in (False, True):
+            with self.subTest(change_source=change_source):
+                job = mcp_server.create_job("Queued resume")
+                work = job / "work"
+                work.mkdir()
+                (work / "page_01.txt").write_text(PAGE, encoding="utf-8", newline="")
+                request = work / "request.json"
+                # The first resume fills in the title omitted from the original request.
+                request.write_text(json.dumps({"source_paths": ["page_01.txt"]}), encoding="utf-8")
+
+                first, second = asyncio.run(resume_twice(job, change_source))
+                self.assertEqual((first.isError, first.structuredContent["status"]), (False, "checked"))
+                if change_source:
+                    self.assertTrue(second.isError, second.structuredContent)
+                    self.assertEqual(second.structuredContent["code"], "resume_mismatch")
+                    self.assertIn("page_01.txt of the job differs", second.structuredContent["message"])
+                    self.assertFalse((work / "request-2.json").exists())
+                else:
+                    self.assertEqual((second.isError, second.structuredContent["status"]), (False, "checked"))
+                self.assertEqual(json.loads(request.read_text(encoding="utf-8"))["title"], "First resume")
+
+    def test_resume_reports_busy_before_reading_a_missing_request(self):
+        job = mcp_server.create_job("Busy resume")
+        (job / "work").mkdir()
+
+        async def resume():
+            return await mcp_server.generate_pages([PAGE], resume_job_id=job.name)
+
+        with (patch.object(mcp_server, "GENERATION_LOCK", asyncio.Lock()),
+              patch.object(mcp_server, "generator_path", return_value=["generate"])):
+            with mcp_server.take_generation_lock():
+                busy = asyncio.run(resume())
+            missing = asyncio.run(resume())
+
+        self.assertEqual((busy.isError, busy.structuredContent["code"]), (True, "busy"))
+        self.assertEqual((missing.isError, missing.structuredContent["code"]), (True, "job_error"))
+        self.assertIn("no work/request.json", missing.structuredContent["message"])
 
     def test_inspect_image_names_the_pages_of_an_earlier_run(self):
         job = mcp_server.create_job("Проба")

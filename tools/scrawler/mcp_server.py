@@ -580,37 +580,31 @@ async def generate_pages(
         generator_path()
     except RuntimeError as exc:
         return result({"status": "error", "code": "setup_error", "message": str(exc)}, error=True)
-    continued, sample = None, None
+    sample = None
     if resume_job_id is None:
         try:
             sample = reference_files(reference_name)
         except (OSError, ValueError) as exc:
             return result({"status": "error", "code": "setup_error", "message": str(exc)}, error=True)
-    else:
-        try:
-            continued = continued_job(resume_job_id, pages, reference_name)
-        except FileExistsError as exc:
-            return result({"status": "error", "code": "already_generated", "job_id": resume_job_id,
-                           "message": str(exc), "advice": ALREADY_GENERATED}, error=True)
-        except Mismatch as exc:
-            return result({"status": "error", "code": "resume_mismatch", "job_id": resume_job_id,
-                           "message": str(exc)}, error=True)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            return result({"status": "error", "code": "job_error", "message": str(exc)}, error=True)
 
     async with GENERATION_LOCK:
         data = {}
         try:
             async with exclusive_generation():
                 label = title
-                if continued:
-                    job, saved = continued
+                if resume_job_id is not None:
+                    # A queued or separate server may have changed the request, sources or output.
+                    # Validate and read them only after both locks are held.
+                    try:
+                        job, saved = continued_job(resume_job_id, pages, reference_name)
+                    except FileExistsError as exc:
+                        return result({"status": "error", "code": "already_generated", "job_id": resume_job_id,
+                                       "message": str(exc), "advice": ALREADY_GENERATED}, error=True)
+                    except Mismatch as exc:
+                        return result({"status": "error", "code": "resume_mismatch", "job_id": resume_job_id,
+                                       "message": str(exc)}, error=True)
                     work = job / "work"
                     data.update(job_id=job.name, job_dir=str(job))
-                    if (job / "output").exists():  # a call that ran meanwhile finished this job
-                        return result({**data, "status": "error", "code": "already_generated",
-                                       "message": f"The job already has its pages in {job / 'output'}.",
-                                       "advice": ALREADY_GENERATED}, error=True)
                     number = next_number(work, REQUEST)
                     (work / "request.json").replace(work / f"request-{number}.json")
                     with suppress(OSError):  # the log of the earlier run stays next to its request
@@ -628,7 +622,7 @@ async def generate_pages(
                     shutil.copyfile(sample[1], reference_copy / "sample.npy")
                     (reference_copy / "sample.txt").write_bytes(sample[2])
                     reference = {"kind": sample[0], "name": sample[1].stem}
-                data.update(job_id=job.name, job_dir=str(job), resumed=continued is not None)
+                data.update(job_id=job.name, job_dir=str(job), resumed=resume_job_id is not None)
                 log = work / "generation.log"
                 command = generator_command(paths, work, seed, margin_mm, check_seeds, check_only)
                 data.update(source_paths=[str(path) for path in paths], log_path=str(log), reference=reference)
@@ -902,41 +896,40 @@ async def redraw_fragments(
     now and whether it is still flagged. check_seeds replaces the check of the original run.
     """
     data = {"job_id": job_id}
-    try:
-        job = job_folder(job_id)
-        work, output = job / "work", job / "output"
-        request = read_json(work / "request.json",
-                            "The job has no work/request.json: only jobs of generate_pages can be redrawn.")
-        report = read_json(work / "layout-report.json",
-                           "The job has no work/layout-report.json: it was only checked for layout, "
-                           "or its generation did not finish.")
-        try:
-            cache = read_json(work / "ink-cache.json",
-                              "The job has no work/ink-cache.json: its generation did not finish.")
-            if not isinstance(cache, dict) or not isinstance(cache.get("items"), dict):
-                raise ValueError("work/ink-cache.json is damaged or was written by another version of Scrawler.")
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"work/ink-cache.json is damaged: not valid JSON ({exc}).") from exc
-        cache = cache["items"]
-        if any("pieces" not in row for page in report["pages"] for row in page["rows"]):
-            raise ValueError("The report of this job lists no fragments. Generate the pages again before redrawing.")
-        # Paths built from the job folder: the absolute paths of the request break when the checkout moves.
-        paths = [work / Path(path).name for path in request["source_paths"]]
-        generator_path()
-        data.update(job_dir=str(job))
-    except RuntimeError as exc:
-        return result({**data, "status": "error", "code": "setup_error", "message": str(exc)}, error=True)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        damaged = {"advice": DAMAGED_CACHE} if "ink-cache.json is damaged" in str(exc) else {}
-        return result({**data, "status": "error", "code": "job_error", "message": str(exc), **damaged}, error=True)
-    try:
-        chosen = resolve_fragments(report, cache, fragments)
-    except ValueError as exc:
-        return result({**data, "status": "error", "code": "invalid_fragments", "message": str(exc)}, error=True)
-
     async with GENERATION_LOCK:
         try:
             async with exclusive_generation():
+                # Resolve selectors against the report and cache protected by both locks. A previous
+                # redraw may have changed rows, coordinates, variants or scale while this call waited.
+                job = job_folder(job_id)
+                work, output = job / "work", job / "output"
+                request = read_json(work / "request.json",
+                                    "The job has no work/request.json: only jobs of generate_pages can be redrawn.")
+                report = read_json(work / "layout-report.json",
+                                   "The job has no work/layout-report.json: it was only checked for layout, "
+                                   "or its generation did not finish.")
+                try:
+                    cache = read_json(work / "ink-cache.json",
+                                      "The job has no work/ink-cache.json: its generation did not finish.")
+                    if not isinstance(cache, dict) or not isinstance(cache.get("items"), dict):
+                        raise ValueError("work/ink-cache.json is damaged or was written by another version of Scrawler.")
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"work/ink-cache.json is damaged: not valid JSON ({exc}).") from exc
+                cache = cache["items"]
+                if any("pieces" not in row for page in report["pages"] for row in page["rows"]):
+                    raise ValueError("The report of this job lists no fragments. Generate the pages again before redrawing.")
+                # Paths built from the job folder survive moving the checkout.
+                paths = [work / Path(path).name for path in request["source_paths"]]
+                try:
+                    generator_path()
+                except RuntimeError as exc:
+                    return result({**data, "status": "error", "code": "setup_error", "message": str(exc)}, error=True)
+                data.update(job_dir=str(job))
+                try:
+                    chosen = resolve_fragments(report, cache, fragments)
+                except ValueError as exc:
+                    return result({**data, "status": "error", "code": "invalid_fragments", "message": str(exc)}, error=True)
+
                 number, attempt = archive_output(job)
                 replaced = write_rejected(work, chosen, number)
                 keys = {(piece["kind"], piece["text"], piece["variant"]) for piece in chosen}
@@ -1011,7 +1004,8 @@ async def redraw_fragments(
         except Busy as exc:
             return result({**data, "status": "error", "code": "busy", "message": str(exc)}, error=True)
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
-            return result({**data, "status": "error", "code": "job_error", "message": str(exc)}, error=True)
+            damaged = {"advice": DAMAGED_CACHE} if "ink-cache.json is damaged" in str(exc) else {}
+            return result({**data, "status": "error", "code": "job_error", "message": str(exc), **damaged}, error=True)
 
 
 if __name__ == "__main__":
